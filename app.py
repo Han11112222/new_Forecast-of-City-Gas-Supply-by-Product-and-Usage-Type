@@ -3261,6 +3261,284 @@ def render_factor_corr_matrix(merged, product):
 
 
 # ══════════════════════════════════════════════
+# 총 공급량 예측 탭
+# ══════════════════════════════════════════════
+TOTAL_COL = "총공급량"
+
+
+@st.cache_data(ttl=1800)
+def load_sheet1_bio():
+    """Sheet 1 상품별 분배 표의 BIO가스 행. 행을 확인하지 못하면 None."""
+    try:
+        resp = requests.get(SHEET1_URL, timeout=30)
+        resp.raise_for_status()
+        raw = pd.read_csv(StringIO(resp.text), header=None)
+    except Exception:
+        return None
+    title_idx = _find_row_containing(raw, SUPPLY_TITLE_VARIANTS)
+    if title_idx is None:
+        return None
+    header_idx = title_idx + 1
+    bio_row = header_idx + N_HOUSING + 1 + BIO_SKIP_AFTER_N_OTHER + 1
+    if bio_row >= len(raw):
+        return None
+    label = " ".join(str(v) for v in raw.iloc[bio_row, :DATA_START_COL] if pd.notna(v))
+    if "BIO" not in label.upper() and "바이오" not in label:
+        return None
+    dates = pd.to_datetime(raw.iloc[header_idx, DATA_START_COL:], errors="coerce")
+    valid_cols = [i for i, d in enumerate(dates) if pd.notna(d)]
+    vals = pd.to_numeric(
+        raw.iloc[bio_row, DATA_START_COL:].iloc[valid_cols].astype(str).str.replace(",", ""),
+        errors="coerce").values
+    return pd.Series(vals, index=pd.DatetimeIndex(dates.iloc[valid_cols]))
+
+
+def get_complete_month_temp(temp_daily):
+    """일수가 거의 다 찬 달(누락 2일 이하)만 월평균기온 계산 — 진행 중인 달 제외."""
+    g = temp_daily.groupby(["연", "월"])["평균기온"].agg(["mean", "count"]).reset_index()
+    days = pd.to_datetime(dict(year=g["연"], month=g["월"], day=1)).dt.days_in_month
+    g = g[g["count"] >= days - 2]
+    return g[["연", "월", "mean"]].rename(columns={"mean": "월평균기온"})
+
+
+def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
+    st.markdown("### 🧮 총 공급량 예측 (Poly-3)")
+    st.markdown("""
+    <div class="info-box">
+    전 상품을 합친 <b>총 공급량</b>을 기온 3차식 하나로 러프하게 예측합니다.<br>
+    <b>Normal</b> = 선택한 연도(기본 최근 3년)의 월별 평균기온 · <b>Best / Conservative</b> = Normal 기온 + Δ°C
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── 월별 총 공급량 ──
+    total = supply_df[[p for p in PRODUCT_LIST if p in supply_df.columns]].sum(axis=1, min_count=1)
+    bio = load_sheet1_bio()
+    if bio is not None:
+        bio = bio[~bio.index.duplicated()].reindex(total.index).fillna(0)
+        total = total + bio
+    total_df = pd.DataFrame({"연": total.index.year, "월": total.index.month, TOTAL_COL: total.values})
+    total_df = total_df[total_df[TOTAL_COL] > 0].reset_index(drop=True)
+
+    temp_m = get_complete_month_temp(temp_daily)
+    data = total_df.merge(temp_m, on=["연", "월"], how="inner")
+    if data.empty:
+        st.warning("총 공급량과 기온 데이터의 겹치는 기간이 없습니다.")
+        return
+    data_years = sorted(int(y) for y in data["연"].unique())
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.text_input("예측 대상", value=f"총 공급량 (전 상품 합계, BIO가스 {'포함' if bio is not None else '미포함'})",
+                      disabled=True, key="tot_target")
+    with c2:
+        train_years = st.multiselect("학습 연도 선택", options=data_years,
+            default=default_train_years(data_years), key="tot_train_years")
+    st.caption("👆 학습 연도: Poly-3 모델(기온↔총 공급량 관계식)을 학습할 때 사용할 연도")
+
+    max_year = max(years_all)
+    temp_year_options = sorted(int(y) for y in temp_m["연"].unique())
+    default_temp_years = [y for y in (max_year - 2, max_year - 1, max_year) if y in temp_year_options]
+    temp_avg_years = st.multiselect(
+        "🌡️ 학습 기온 선택 (예상기온 산출 기준 연도 · 기본값: 최근 3년 평균)",
+        options=temp_year_options,
+        default=default_temp_years or temp_year_options[-3:],
+        key="tot_temp_years")
+    st.caption("👆 선택한 연도 중 아직 끝나지 않은 달은 직전연도 같은 달의 기온으로 대신합니다.")
+
+    st.markdown('<div class="sub">🌡️ 시나리오 Δ°C (예상기온 보정)</div>', unsafe_allow_html=True)
+    sc1, sc2, sc3 = st.columns(3)
+    with sc1:
+        d_norm = st.number_input("Normal Δ°C", value=0.0, step=0.1, format="%.1f", key="tot_d_norm")
+    with sc2:
+        d_best = st.number_input("Best Δ°C", value=-1.0, step=0.1, format="%.1f", key="tot_d_best")
+    with sc3:
+        d_cons = st.number_input("Conservative Δ°C", value=1.0, step=0.1, format="%.1f", key="tot_d_cons")
+
+    st.markdown('<div class="sub">📅 예측 기간</div>', unsafe_allow_html=True)
+    year_options = list(range(2020, 2036))
+    next_idx = year_options.index(min(max(max_year + 1, 2020), 2035))
+    pc1, pc2, pc3, pc4 = st.columns(4)
+    with pc1:
+        start_y = st.selectbox("시작 연도", year_options, index=next_idx, key="tot_sy")
+    with pc2:
+        start_m = st.selectbox("시작 월", list(range(1, 13)), index=0, key="tot_sm")
+    with pc3:
+        end_y = st.selectbox("종료 연도", year_options, index=next_idx, key="tot_ey")
+    with pc4:
+        end_m = st.selectbox("종료 월", list(range(1, 13)), index=11, key="tot_em")
+
+    # 한 번 실행하면 Δ°C 등을 바꿀 때마다 바로 다시 계산
+    if st.button("🧮 총 공급량 예측 실행", type="primary", key="btn_total_pred"):
+        st.session_state["total_pred_run"] = True
+    if not st.session_state.get("total_pred_run", False):
+        return
+
+    if not train_years:
+        st.warning("학습 연도를 선택해주세요."); return
+    if not temp_avg_years:
+        st.warning("학습 기온(예상기온 산출 기준) 연도를 선택해주세요."); return
+    train = data[data["연"].isin(train_years)]
+    if len(train) < 12:
+        st.error("학습 데이터가 12건 미만입니다. 학습 연도를 추가해주세요."); return
+
+    f_start = pd.Timestamp(year=start_y, month=start_m, day=1)
+    f_end = pd.Timestamp(year=end_y, month=end_m, day=1)
+    if f_end < f_start:
+        st.error("예측 종료가 시작보다 앞입니다."); return
+
+    # ── Normal 예상기온 ──
+    lookup = {(int(r["연"]), int(r["월"])): float(r["월평균기온"]) for _, r in temp_m.iterrows()}
+    normal_temp, replaced = {}, []
+    for m in range(1, 13):
+        vals = []
+        for y in sorted(temp_avg_years):
+            if (y, m) in lookup:
+                vals.append(lookup[(y, m)])
+            elif (y - 1, m) in lookup:
+                vals.append(lookup[(y - 1, m)])
+                replaced.append(f"{y}년 {m}월→{y - 1}년")
+        normal_temp[m] = float(np.mean(vals)) if vals else float(temp_m[temp_m["월"] == m]["월평균기온"].mean())
+
+    months = pd.date_range(start=f_start, end=f_end, freq="MS")
+    fut = pd.DataFrame({"연": months.year, "월": months.month})
+    fut["예상기온"] = fut["월"].map(normal_temp)
+    n_uploaded = 0
+    if forecast_temp_df is not None:
+        up = forecast_temp_df.groupby(["연", "월"])["예상기온"].mean()
+        for i in fut.index:
+            key = (int(fut.at[i, "연"]), int(fut.at[i, "월"]))
+            if key in up.index:
+                fut.at[i, "예상기온"] = float(up.loc[key])
+                n_uploaded += 1
+    if fut["예상기온"].isna().any():
+        st.error("예상기온을 정할 수 없는 월이 있습니다. 학습 기온 연도를 바꿔주세요."); return
+
+    st.caption(f"🌡️ 예상기온 산출 기준: {', '.join(str(y) for y in sorted(temp_avg_years))}년 월별 평균")
+    if replaced:
+        st.caption("대체 적용: " + ", ".join(replaced))
+    if n_uploaded:
+        st.info(f"업로드한 예상기온이 {n_uploaded}개월에 우선 적용되었습니다.")
+
+    # ── 예측 ──
+    x_train = train["월평균기온"].values.astype(float)
+    y_train = train[TOTAL_COL].values.astype(float)
+    _, r2_train, model, _ = fit_poly3(x_train, y_train, x_train)
+    st.caption(f"Poly-3 Train R² = {r2_train:.4f} | {poly_eq_text(model)}")
+
+    scenarios = {"Normal": d_norm, "Best": d_best, "Conservative": d_cons}
+    temps = {}
+    result = fut[["연", "월"]].copy()
+    for sname, delta in scenarios.items():
+        temps[sname] = (fut["예상기온"] + delta).values.astype(float)
+        y_pred, _, _, _ = fit_poly3(x_train, y_train, temps[sname])
+        result[sname] = np.clip(np.rint(y_pred).astype(np.int64), 0, None)
+
+    # ── 비교 기준: 12개월이 모두 있는 최근 실적연도 + (있으면) 2026 추정실적 ──
+    refs = {}
+    month_counts = total_df.groupby("연")["월"].nunique()
+    full_years = [int(y) for y, n in month_counts.items() if n == 12]
+    if full_years:
+        ly = max(full_years)
+        refs[f"{ly}년 실적"] = (ly, float(total_df[total_df["연"] == ly][TOTAL_COL].sum()))
+    if 2026 not in full_years:
+        plan, _ = load_plan_actual_est_2026()
+        if plan and len({m for v in plan.values() for m in v}) == 12:
+            refs["2026년 추정실적"] = (2026, float(sum(sum(v.values()) for v in plan.values())))
+
+    # ── 연도별 총량 박스 ──
+    colors = {"Normal": ("#f1f5f9", "#94a3b8"), "Best": ("#dbeafe", "#3b82f6"),
+              "Conservative": ("#fef3c7", "#f59e0b")}
+
+    def _box(col, title, value, bg, border, sub=""):
+        col.markdown(
+            f'<div style="background:{bg}; border-radius:8px; padding:12px 16px; text-align:center; '
+            f'border:2px solid {border};"><div style="font-size:0.85rem; font-weight:600;">{title}</div>'
+            f'<div style="font-size:1.4rem; font-weight:700; color:#1f2937;">{value:,.0f}</div>'
+            f'<div style="font-size:0.75rem; margin-top:4px;">{sub}</div></div>', unsafe_allow_html=True)
+
+    for year, grp in result.groupby("연"):
+        n_months = len(grp)
+        period = "연간" if n_months == 12 else f"{grp['월'].min()}~{grp['월'].max()}월"
+        st.markdown(f"**📊 {year}년 {period} 총 공급량 (MJ)**")
+        # 기준값은 예측 연도보다 앞선 가장 최근 것, 12개월 예측일 때만 비교
+        earlier = [(ry, name, val) for name, (ry, val) in refs.items() if ry < year]
+        base = max(earlier) if (earlier and n_months == 12) else None
+        cols = st.columns(len(scenarios) + (1 if base else 0))
+        offset = 0
+        if base:
+            _box(cols[0], base[1], base[2], "#ffffff", "#1e3a8a", "비교 기준")
+            offset = 1
+        normal_sum = float(grp["Normal"].sum())
+        for i, sname in enumerate(scenarios):
+            val = float(grp[sname].sum())
+            subs = []
+            if sname != "Normal" and normal_sum > 0:
+                subs.append(f"Normal 대비 {val - normal_sum:+,.0f} ({(val / normal_sum - 1) * 100:+.1f}%)")
+            if base:
+                subs.append(f"{base[1]} 대비 {(val / base[2] - 1) * 100:+.1f}%")
+            _box(cols[i + offset], f"{sname} (Δ{scenarios[sname]:+.1f}℃)", val,
+                 *colors[sname], "<br>".join(subs))
+        st.write("")
+
+    # ── 그래프 ──
+    fig = go.Figure()
+    for y in sorted(total_df["연"].unique())[-3:]:
+        act = total_df[total_df["연"] == y].sort_values("월")
+        fig.add_trace(go.Scatter(
+            x=[f"{int(m)}월" for m in act["월"]], y=act[TOTAL_COL],
+            mode="lines+markers", name=f"{y} 실적",
+            hovertemplate="%{x} %{y:,.0f} MJ<extra></extra>"))
+    line_styles = {"Normal": ("#374151", "dash"), "Best": ("#2563eb", "dot"),
+                   "Conservative": ("#f59e0b", "dot")}
+    for year in sorted(result["연"].unique()):
+        mask = (result["연"] == year).values
+        for sname, (color, dash) in line_styles.items():
+            fig.add_trace(go.Scatter(
+                x=[f"{int(m)}월" for m in result.loc[mask, "월"]], y=result.loc[mask, sname],
+                customdata=np.round(temps[sname][mask], 2),
+                mode="lines+markers", name=f"예측({sname}) {year}",
+                line=dict(color=color, dash=dash, width=2),
+                hovertemplate="%{x} %{y:,.0f} MJ<br>기온 %{customdata:.1f}℃<extra></extra>"))
+    fig.update_layout(**CHART_LAYOUT)
+    fig.update_layout(
+        title=f"총 공급량 — Poly-3 예측 (Train R²={r2_train:.4f})",
+        xaxis_title="월", yaxis_title="공급량 (MJ)", yaxis_rangemode="tozero",
+        xaxis_categoryorder="array", xaxis_categoryarray=MONTH_KR,
+        margin=dict(t=60, b=100), height=500, dragmode="pan",
+        legend=dict(orientation="h", yanchor="top", y=-0.13, xanchor="center", x=0.5, font=dict(size=10)))
+    st.plotly_chart(fig, use_container_width=True, config=dict(scrollZoom=True, displaylogo=False))
+
+    # ── 월별 표 ──
+    st.markdown('<div class="sub">📋 총 공급량 — 시나리오별 월별 예측</div>', unsafe_allow_html=True)
+    table = result[["연", "월"]].copy()
+    table["Normal 기온"] = [f"{t:.1f}" for t in temps["Normal"]]
+    for sname in scenarios:
+        table[sname] = result[sname]
+    sum_row = {"연": "합계", "월": "", "Normal 기온": ""}
+    for sname in scenarios:
+        sum_row[sname] = result[sname].sum()
+    table = pd.concat([table, pd.DataFrame([sum_row])], ignore_index=True)
+    render_centered_table(table, int_cols=list(scenarios.keys()))
+
+    with st.expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
+        st.plotly_chart(_make_scatter_chart(x_train, y_train, "총 공급량 — 기온 vs 공급량",
+                                            "기온 (℃)", "공급량 (MJ)", r2_train),
+                        use_container_width=True, config=dict(scrollZoom=True, displaylogo=False))
+
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for sname in scenarios:
+            out = result[["연", "월"]].copy()
+            out["예상기온"] = temps[sname]
+            out[TOTAL_COL] = result[sname]
+            out.to_excel(writer, sheet_name=sname, index=False)
+    st.download_button("⬇️ 총 공급량 예측 결과 엑셀 다운로드", data=buf.getvalue(),
+        file_name="총공급량_예측_결과.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="dl_total_xlsx")
+
+
+# ══════════════════════════════════════════════
 # 메인
 # ══════════════════════════════════════════════
 
@@ -3297,9 +3575,12 @@ def main():
             "🧊 판매량 예측 (냉방용)",
             "⚖️ 판매량 vs 공급량",
             "🧊 냉방용 Simulation",
+            "🧮 총 공급량 예측",
         ]
+        # 화면 표시 순서: '공급량 예측' 바로 아래에 '총 공급량 예측'
+        menu_display = menu_options[:4] + [menu_options[7]] + menu_options[4:7]
         selected_menu = st.radio(
-            "분석 메뉴", options=menu_options,
+            "분석 메뉴", options=menu_display,
             index=0, label_visibility="collapsed", key="main_menu")
 
         st.markdown("---")
@@ -4358,6 +4639,10 @@ D~O열: 상품별 1~12월 실적 추정값
             st.download_button("⬇️ 예측 결과 엑셀 다운로드", data=buf.getvalue(),
                 file_name="공급량_예측_결과.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    # ═══ 총 공급량 예측 ═══
+    elif selected_menu == menu_options[7]:
+        render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df)
 
     # ═══ TAB 4: 판매량 예측 (냉방용) ═══
     elif selected_menu == menu_options[4]:
