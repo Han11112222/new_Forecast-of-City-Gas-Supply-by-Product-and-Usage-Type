@@ -3577,10 +3577,8 @@ def main():
             "🧊 냉방용 Simulation",
             "🧮 총 공급량 예측",
         ]
-        # 화면 표시 순서: '공급량 예측' 바로 아래에 '총 공급량 예측'
-        menu_display = menu_options[:4] + [menu_options[7]] + menu_options[4:7]
         selected_menu = st.radio(
-            "분석 메뉴", options=menu_display,
+            "분석 메뉴", options=menu_options,
             index=0, label_visibility="collapsed", key="main_menu")
 
         st.markdown("---")
