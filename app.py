@@ -3301,6 +3301,128 @@ def get_complete_month_temp(temp_daily):
     return g[["연", "월", "mean"]].rename(columns={"mean": "월평균기온"})
 
 
+def render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
+                              x_train, y_train):
+    """[기온분리] 한 달을 두 구간(예: 1~15일 / 16~말일)으로 나눠 구간별 Δ°C를 적용.
+    - 구간 Normal 기온 = 월 Normal 기온 + (학습 기온 연도의 구간 평균 − 월 평균)
+    - 구간 공급량 = 월 Poly-3에 구간 기온을 넣은 값 × (구간 일수 ÷ 월 일수)
+    - Δ가 모두 0이면 합계가 위 표의 Normal과 같아지도록 보정
+    반환: 엑셀 저장용 DataFrame (계산하지 못하면 None)"""
+    st.markdown('<div class="sub">✂️ 기온분리</div>', unsafe_allow_html=True)
+    st.caption("한 달을 두 구간으로 나눠 서로 다른 Δ°C를 적용합니다. Δ°C는 Normal 기온 대비이며, +는 더 따뜻함입니다.")
+
+    ym_list = [(int(y), int(m)) for y, m in zip(result["연"], result["월"])]
+    dec_idx = next((i for i, (_, m) in enumerate(ym_list) if m == 12), 0)
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        year, month = st.selectbox("분석 월", ym_list, index=dec_idx,
+                                   format_func=lambda v: f"{v[0]}년 {v[1]}월", key="tot_split_ym")
+    n_days = pd.Timestamp(year=year, month=month, day=1).days_in_month
+    with c2:
+        split_day = int(st.number_input("앞 구간 마지막 일", min_value=1, max_value=27, value=15,
+                                        step=1, key="tot_split_day"))
+    with c3:
+        d_front = st.number_input(f"1~{split_day}일 Δ°C", value=2.0, step=0.1, format="%.1f",
+                                  key="tot_split_d1")
+    with c4:
+        d_back = st.number_input(f"{split_day + 1}~{n_days}일 Δ°C", value=1.0, step=0.1, format="%.1f",
+                                 key="tot_split_d2")
+
+    # ── 학습 기온 연도의 구간별 평균 (월이 덜 끝난 해는 직전연도로 대체: 위 Normal 산출과 동일) ──
+    front_vals, back_vals, used_years = [], [], []
+    for y in sorted(temp_avg_years):
+        use_y = y if (y, month) in lookup else (y - 1 if (y - 1, month) in lookup else None)
+        if use_y is None:
+            continue
+        d = temp_daily[(temp_daily["연"] == use_y) & (temp_daily["월"] == month)]
+        front = d[d["일자"].dt.day <= split_day]["평균기온"]
+        back = d[d["일자"].dt.day > split_day]["평균기온"]
+        if front.empty or back.empty:
+            continue
+        front_vals.append(float(front.mean()))
+        back_vals.append(float(back.mean()))
+        used_years.append(use_y)
+    if not front_vals:
+        st.warning("선택한 월의 일별 기온이 부족해 기온분리를 계산할 수 없습니다.")
+        return None
+
+    row = ym_list.index((year, month))
+    days = np.array([split_day, n_days - split_day], dtype=float)
+    weight = days / n_days
+    hist = np.array([np.mean(front_vals), np.mean(back_vals)])
+    month_temp = float(temps["Normal"][row])
+    base_temp = month_temp + (hist - float(np.sum(hist * weight)))
+    delta = np.array([d_front, d_back], dtype=float)
+    new_temp = base_temp + delta
+
+    def _predict(t):
+        y_pred, _, _, _ = fit_poly3(x_train, y_train, np.asarray(t, dtype=float))
+        return np.clip(y_pred, 0, None)
+
+    month_normal = float(result["Normal"].iloc[row])
+    base_raw = _predict(base_temp) * weight
+    if base_raw.sum() <= 0:
+        st.warning("예측값이 0 이하라 기온분리를 계산할 수 없습니다.")
+        return None
+    scale = month_normal / base_raw.sum()
+    base_q = base_raw * scale
+    new_q = _predict(new_temp) * weight * scale
+    split_total = float(new_q.sum())
+    diff_total = split_total - month_normal
+
+    # ── 월 합계 비교 박스 ──
+    def _box(col, title, value, bg, border):
+        sub = "" if title == "Normal" else (
+            f"Normal 대비 {value - month_normal:+,.0f} ({(value / month_normal - 1) * 100:+.1f}%)")
+        col.markdown(
+            f'<div style="background:{bg}; border-radius:8px; padding:12px 16px; text-align:center; '
+            f'border:2px solid {border};"><div style="font-size:0.85rem; font-weight:600;">{title}</div>'
+            f'<div style="font-size:1.4rem; font-weight:700; color:#1f2937;">{value:,.0f}</div>'
+            f'<div style="font-size:0.75rem; margin-top:4px;">{sub}&nbsp;</div></div>', unsafe_allow_html=True)
+
+    st.markdown(f"**📊 {year}년 {month}월 총 공급량 비교 (MJ)**")
+    b1, b2, b3, b4 = st.columns(4)
+    _box(b1, "Normal", month_normal, "#f1f5f9", "#94a3b8")
+    _box(b2, f"기온분리 (Δ{d_front:+.1f} / Δ{d_back:+.1f}℃)", split_total, "#dcfce7", "#16a34a")
+    _box(b3, "Best (월 전체)", float(result["Best"].iloc[row]), "#dbeafe", "#3b82f6")
+    _box(b4, "Conservative (월 전체)", float(result["Conservative"].iloc[row]), "#fef3c7", "#f59e0b")
+    st.write("")
+
+    # ── 구간별 표 ──
+    labels = [f"{month}월 1~{split_day}일", f"{month}월 {split_day + 1}~{n_days}일"]
+    rows = []
+    for i in range(2):
+        rows.append({
+            "구간": labels[i], "일수": f"{int(days[i])}",
+            "Normal 기온": f"{base_temp[i]:.1f}", "Δ°C": f"{delta[i]:+.1f}", "적용 기온": f"{new_temp[i]:.1f}",
+            "Normal": int(round(base_q[i])), "기온분리": int(round(new_q[i])),
+            "증감": int(round(new_q[i] - base_q[i])),
+            "증감률": f"{(new_q[i] / base_q[i] - 1) * 100:+.1f}%" if base_q[i] > 0 else "-",
+        })
+    avg_delta = float(np.sum(delta * weight))
+    rows.append({
+        "구간": "합계", "일수": f"{n_days}",
+        "Normal 기온": f"{month_temp:.1f}", "Δ°C": f"{avg_delta:+.2f}",
+        "적용 기온": f"{month_temp + avg_delta:.1f}",
+        "Normal": int(round(month_normal)), "기온분리": int(round(split_total)),
+        "증감": int(round(diff_total)),
+        "증감률": f"{(split_total / month_normal - 1) * 100:+.1f}%",
+    })
+    out = pd.DataFrame(rows)
+    render_centered_table(out, int_cols=["Normal", "기온분리", "증감"])
+
+    year_normal = float(result[result["연"] == year]["Normal"].sum())
+    n_months = int((result["연"] == year).sum())
+    period = "연간" if n_months == 12 else "예측기간"
+    st.info(f"{month}월에만 기온분리를 적용하면 {year}년 {period} 합계는 "
+            f"{year_normal:,.0f} → {year_normal + diff_total:,.0f} MJ ({diff_total:+,.0f} MJ) 입니다. "
+            f"(다른 달은 Normal)")
+    st.caption(f"※ 구간 기온 기준: {', '.join(str(y) for y in used_years)}년 {month}월 일별 평균기온. "
+               "구간 공급량은 월 단위 3차식을 일수 비율로 나눈 추정치입니다(일별 모형 아님). "
+               "합계 행의 Δ°C는 일수 가중평균입니다.")
+    return out
+
+
 def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
     st.markdown("### 🧮 총 공급량 예측 (Poly-3)")
     st.markdown("""
@@ -3520,6 +3642,10 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
     table = pd.concat([table, pd.DataFrame([sum_row])], ignore_index=True)
     render_centered_table(table, int_cols=list(scenarios.keys()))
 
+    # ── 기온분리 (월 안에서 구간별 Δ°C) ──
+    split_out = render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
+                                          x_train, y_train)
+
     with st.expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
         st.plotly_chart(_make_scatter_chart(x_train, y_train, "총 공급량 — 기온 vs 공급량",
                                             "기온 (℃)", "공급량 (MJ)", r2_train),
@@ -3532,6 +3658,8 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
             out["예상기온"] = temps[sname]
             out[TOTAL_COL] = result[sname]
             out.to_excel(writer, sheet_name=sname, index=False)
+        if split_out is not None:
+            split_out.to_excel(writer, sheet_name="기온분리", index=False)
     st.download_button("⬇️ 총 공급량 예측 결과 엑셀 다운로드", data=buf.getvalue(),
         file_name="총공급량_예측_결과.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
