@@ -3370,9 +3370,6 @@ def render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
     new_q = _predict(new_temp) * weight * scale
     split_total = float(new_q.sum())
     diff_total = split_total - month_normal
-    if year == CMP_YEAR and month == 12:   # '2026년 실적 비교'에서 사용
-        st.session_state["split_dec_2026"] = {
-            "mj": split_total, "d1": float(d_front), "d2": float(d_back), "day": split_day}
 
     # ── 월 합계 비교 박스 ──
     def _box(col, title, value, bg, border):
@@ -3415,6 +3412,23 @@ def render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
     out = pd.DataFrame(rows)
     render_centered_table(out, int_cols=["Normal", "기온분리", "증감"])
 
+    # ── 12월 예상실적 적용 버튼 (표의 Normal / 기온분리 열 아래) ──
+    if year == CMP_YEAR and month == 12:
+        applied = st.session_state.get("dec_apply_2026")
+        split_label = (f"기온분리 1–{split_day}일 {d_front:+.1f}℃, "
+                       f"{split_day + 1}–{n_days}일 {d_back:+.1f}℃")
+        btn_cols = st.columns(len(out.columns))
+        for col_name, value, label, key in (
+                ("Normal", month_normal, "Normal", "btn_apply_normal"),
+                ("기온분리", split_total, split_label, "btn_apply_split")):
+            on = bool(applied) and applied["label"] == label and abs(applied["mj"] - value) < 0.5
+            btn_cols[out.columns.get_loc(col_name)].button(
+                "✔ 적용됨" if on else f"{col_name} 적용", key=key,
+                type="primary" if on else "secondary", use_container_width=True,
+                on_click=_apply_dec_value, args=(value, label))
+        st.caption("☝️ 버튼을 누른 값이 아래 '2026년 실적 비교'의 12월 예상실적이 됩니다. "
+                   "Δ°C를 바꾼 뒤에는 다시 눌러주세요.")
+
     year_normal = float(result[result["연"] == year]["Normal"].sum())
     n_months = int((result["연"] == year).sum())
     period = "연간" if n_months == 12 else "예측기간"
@@ -3436,8 +3450,7 @@ CMP_PLAN2 = "② 마케팅팀 계획"
 CMP_PLAN3 = "③ 실적 추정"
 CMP_ACT = "실적(시뮬레이션)"
 CMP_PLANS = [CMP_PLAN1, CMP_PLAN2, CMP_PLAN3]
-CMP_COLORS = {CMP_PLAN1: "#94a3b8", CMP_PLAN2: "#f59e0b", CMP_PLAN3: "#8b5cf6", CMP_ACT: "#dc2626"}
-CMP_BG = {CMP_PLAN1: "#f1f5f9", CMP_PLAN2: "#fef3c7", CMP_PLAN3: "#ede9fe", CMP_ACT: "#fee2e2"}
+CMP_COLORS = {CMP_PLAN1: "#C3CAD4", CMP_PLAN2: "#8EA6BF", CMP_PLAN3: "#5F7F9E", CMP_ACT: "#1F3A5F"}
 SRC_DAILY = "일별 공급량 합계"
 SRC_MONTHLY = "월별 상품 실적([new ver])"
 
@@ -3608,55 +3621,70 @@ def _parse_plan_xlsx(uploaded):
         return {}, f"업로드 파일을 읽지 못했습니다: {e}"
 
 
-def _cmp_card(col, title, value, unit, sub, bg, border, strong=False):
-    width = "3px" if strong else "1.5px"
+def _cmp_card(col, title, lines, accent, emphasize=False):
+    """lines: [(라벨, 값)] — 모든 값은 같은 글자 크기로 표시"""
+    body = "".join(
+        f'<div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; '
+        f'padding:5px 0; border-top:1px solid #EEF1F5;">'
+        f'<span style="font-size:0.8rem; color:#6B7785; white-space:nowrap;">{label}</span>'
+        f'<span style="font-size:1.25rem; font-weight:700; color:#1F2937; white-space:nowrap;">{value}</span></div>'
+        for label, value in lines)
+    bg = "#F5F8FB" if emphasize else "#FFFFFF"
     col.markdown(
-        f'<div style="background:{bg}; border-radius:10px; padding:14px 12px; text-align:center; '
-        f'border:{width} solid {border}; min-height:128px;">'
-        f'<div style="font-size:0.88rem; font-weight:700;">{title}</div>'
-        f'<div style="font-size:1.45rem; font-weight:800; color:#1f2937;">{value}</div>'
-        f'<div style="font-size:0.72rem; color:#6b7280;">{unit}</div>'
-        f'<div style="font-size:0.78rem; margin-top:4px;">{sub}</div></div>', unsafe_allow_html=True)
+        f'<div style="background:{bg}; border:1px solid #DCE2EA; border-top:4px solid {accent}; '
+        f'border-radius:8px; padding:12px 14px;">'
+        f'<div style="font-size:0.92rem; font-weight:700; color:#1F3A5F; margin-bottom:8px;">{title}</div>'
+        f'{body}</div>', unsafe_allow_html=True)
 
 
-def _cmp_html_table(headers, rows, row_bg=None, col_bg=None, bold_rows=()):
-    row_bg, col_bg = row_bg or {}, col_bg or {}
-    html = '<table style="width:100%; border-collapse:collapse; font-size:0.86rem;"><thead><tr>'
-    for j, h in enumerate(headers):
-        html += (f'<th style="border:1px solid #e5e7eb; padding:6px; text-align:center; '
-                 f'background:{col_bg.get(j, "#f8fafc")};">{h}</th>')
+def _cmp_html_table(headers, rows, bold_rows=(), shade_rows=(), shade_cols=()):
+    html = ('<div style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; '
+            'font-size:0.86rem;"><thead><tr>')
+    for h in headers:
+        html += ('<th style="border:1px solid #DCE2EA; padding:7px; text-align:center; '
+                 f'background:#EEF2F7; color:#1F3A5F;">{h}</th>')
     html += "</tr></thead><tbody>"
     for i, row in enumerate(rows):
         html += "<tr>"
         for j, v in enumerate(row):
-            bg = row_bg.get(i) or col_bg.get(j) or "transparent"
+            bg = "#E4EAF2" if i in shade_rows else ("#F5F8FB" if j in shade_cols else "transparent")
             weight = "700" if i in bold_rows else "400"
             align = "center" if j == 0 else "right"
-            html += (f'<td style="border:1px solid #e5e7eb; padding:6px 8px; text-align:{align}; '
-                     f'background:{bg}; font-weight:{weight};">{v}</td>')
+            html += (f'<td style="border:1px solid #DCE2EA; padding:6px 8px; text-align:{align}; '
+                     f'background:{bg}; font-weight:{weight}; white-space:nowrap;">{v}</td>')
         html += "</tr>"
-    st.markdown(html + "</tbody></table>", unsafe_allow_html=True)
+    st.markdown(html + "</tbody></table></div>", unsafe_allow_html=True)
 
 
-def render_plan_compare(dec_mj, dec_label, key_prefix):
-    """2026년 계획 3종 대비 실적 비교.
-    실적 = 1~11월 실적 + 12월 값(dec_mj: 기온분리 시뮬레이션 등)
-    dec_mj가 None이면 12월은 실적 추정값을 임시 사용."""
-    c1, c2 = st.columns([1, 2])
+def _apply_dec_value(mj, label):
+    st.session_state["dec_apply_2026"] = {"mj": float(mj), "label": label}
+
+
+def render_plan_compare():
+    """2026년 계획 3종 대비 실적 비교 (선택한 월까지 누적).
+    1~11월 = 실적, 12월 = 기온분리 표에서 '적용'한 예상값"""
+    applied = st.session_state.get("dec_apply_2026")
+
+    c1, c2, c3 = st.columns([1.2, 0.8, 2])
     with c1:
-        unit = st.radio("표시 단위", ["GJ", "MJ"], horizontal=True, key=f"{key_prefix}_unit")
+        end_m = st.selectbox("기간 (누적)", list(range(1, 13)), index=11,
+                             format_func=lambda m: f"{m}월 누적", key="cmp_end_month")
     with c2:
-        act_src = st.radio("1~11월 실적 기준", [SRC_DAILY, SRC_MONTHLY], horizontal=True,
-                           key=f"{key_prefix}_src",
+        unit = st.radio("표시 단위", ["GJ", "MJ"], horizontal=True, key="cmp_unit")
+    with c3:
+        act_src = st.radio("1~11월 실적 데이터", [SRC_DAILY, SRC_MONTHLY], horizontal=True,
+                           key="cmp_src",
                            help="일별 공급량 합계는 '공급량 분석' 앱의 실적과 같은 방식입니다.")
     div = 1000.0 if unit == "GJ" else 1.0
+    months = list(range(1, end_m + 1))
+    period = "연간" if end_m == 12 else f"1–{end_m}월 누적"
 
     with st.expander("📎 계획값 출처 / 엑셀로 바꾸기"):
         st.markdown(f"- ①② : [상품별공급량계획 시트](https://docs.google.com/spreadsheets/d/{SUPPLY_PLAN_SHEET_ID}) "
                     "2026년 제출·마케팅팀 블록\n"
                     "- ③ : 같은 시트의 '2026년 추정실적' 섹션 (값이 없는 달은 [new ver] 월별 실적)")
         up = st.file_uploader("①② 를 '공급량(계획_실적).xlsx' 값으로 바꾸려면 업로드", type=["xlsx"],
-                              key=f"{key_prefix}_xlsx")
+                              key="cmp_xlsx")
 
     plans, plan_err = load_gsheet_plan_2026()
     plan_source = "구글시트"
@@ -3684,13 +3712,11 @@ def render_plan_compare(dec_mj, dec_label, key_prefix):
     daily_full = {m: v for m, (v, cnt) in daily.items()
                   if cnt >= pd.Timestamp(year=CMP_YEAR, month=m, day=1).days_in_month}
 
-    p1 = plans.get("V1", {})
-    p2 = plans.get("V2", {})
     p3 = {m: est_total.get(m, new_ver.get(m)) for m in range(1, 13)
           if est_total.get(m, new_ver.get(m)) is not None}
-    series = {CMP_PLAN1: p1, CMP_PLAN2: p2, CMP_PLAN3: p3}
+    series = {CMP_PLAN1: plans.get("V1", {}), CMP_PLAN2: plans.get("V2", {}), CMP_PLAN3: p3}
 
-    # ── 실적: 1~11월 실적 + 12월 시뮬레이션 ──
+    # ── 실적: 1~11월 실적 + 12월 적용값 ──
     first, second = (daily_full, new_ver) if act_src == SRC_DAILY else (new_ver, daily_full)
     first_name, second_name = (("일별합계", "월별실적") if act_src == SRC_DAILY else ("월별실적", "일별합계"))
     actual, kind = {}, {}
@@ -3701,177 +3727,158 @@ def render_plan_compare(dec_mj, dec_label, key_prefix):
             actual[m], kind[m] = second[m], f"실적({second_name})"
         elif m in p3:
             actual[m], kind[m] = p3[m], "추정(실적 없음)"
-    if dec_mj is not None:
-        actual[12], kind[12] = float(dec_mj), dec_label
-    elif 12 in p3:
-        actual[12], kind[12] = p3[12], "추정(임시)"
+    if applied:
+        actual[12], kind[12] = applied["mj"], f"예상({applied['label']})"
 
-    missing = [name for name, s in list(series.items()) + [(CMP_ACT, actual)] if len(s) < 12]
-    if missing:
-        detail = ", ".join(
-            f"{name}({', '.join(str(m) for m in range(1, 13) if m not in s)}월)"
-            for name, s in list(series.items()) + [(CMP_ACT, actual)] if len(s) < 12)
-        st.error(f"월별 값이 비어 있어 연간 합계를 비교할 수 없는 항목이 있습니다 → {detail}. "
-                 "구글시트 공유 설정/값을 확인하거나 위에서 계획 엑셀을 업로드해주세요.")
-    estimated = [m for m in range(1, 12) if kind.get(m, "").startswith("추정")]
+    if end_m == 12:
+        if applied:
+            st.success(f"12월 예상실적 적용값: {applied['mj'] / div:,.0f} {unit} · {applied['label']}")
+        else:
+            st.warning("12월 예상실적이 아직 없습니다. 위 기온분리 표 아래의 'Normal 적용' 또는 "
+                       "'기온분리 적용' 버튼을 눌러주세요.")
+
+    def missing_months(s):
+        return [m for m in months if m not in s]
+
+    gaps = []
+    for name, s in list(series.items()) + [("실적", actual)]:
+        lack = [m for m in missing_months(s) if not (name == "실적" and m == 12 and not applied)]
+        if lack:
+            gaps.append(f"{name}({', '.join(str(m) for m in lack)}월)")
+    if gaps:
+        st.error("값이 비어 있어 누적을 계산할 수 없는 항목이 있습니다 → " + ", ".join(gaps))
+    estimated = [m for m in months if kind.get(m, "").startswith("추정")]
     if estimated:
         st.warning(f"{', '.join(str(m) for m in estimated)}월은 마감 실적이 없어 ③ 추정값을 대신 넣었습니다.")
 
     def total(s):
-        return sum(s.values()) if len(s) == 12 else np.nan
+        return np.nan if missing_months(s) else sum(s[m] for m in months)
+
+    def bad(*v):
+        return any(x is None or pd.isna(x) for x in v)
 
     def f(v):
-        return "-" if v is None or pd.isna(v) else f"{v / div:,.0f}"
+        return "-" if bad(v) else f"{v / div:,.0f}"
 
     def fd(a, b):
-        return "-" if a is None or b is None or pd.isna(a) or pd.isna(b) else f"{(a - b) / div:+,.0f}"
+        return "-" if bad(a, b) else f"{(a - b) / div:+,.0f}"
 
     def fr(a, b):
-        return "-" if a is None or b is None or pd.isna(a) or pd.isna(b) or b == 0 else f"{a / b * 100:.1f}%"
+        return "-" if bad(a, b) or b == 0 else f"{a / b * 100:.1f}%"
 
     totals = {name: total(s) for name, s in series.items()}
     act_total = total(actual)
+    act_name = "예상실적" if end_m == 12 else "실적"
     base = totals[CMP_PLAN1]
 
-    # ── 연간 카드 ──
-    st.markdown(f"**📌 {CMP_YEAR}년 연간 ({unit})** · 기본 기준은 ① 사업계획 제출")
+    # ── 카드 ──
+    st.markdown(f"**{CMP_YEAR}년 {period} 계획대비 {act_name} ({unit})**")
     cols = st.columns(4)
-    _cmp_card(cols[0], f"{CMP_PLAN1} (기준)", f(base), unit, "기준 계획",
-              CMP_BG[CMP_PLAN1], "#64748b")
-    for col, name, title in ((cols[1], CMP_PLAN2, f"⭐ {CMP_PLAN2}"), (cols[2], CMP_PLAN3, f"⭐ {CMP_PLAN3}")):
-        _cmp_card(col, title, f(totals[name]), unit,
-                  f"①대비 <b>{fd(totals[name], base)}</b> ({fr(totals[name], base)})",
-                  CMP_BG[name], CMP_COLORS[name], strong=True)
-    _cmp_card(cols[3], f"🔴 {CMP_ACT}", f(act_total), unit,
-              f"①대비 <b>{fd(act_total, base)}</b> ({fr(act_total, base)})",
-              CMP_BG[CMP_ACT], CMP_COLORS[CMP_ACT], strong=True)
+    for col, name in zip(cols[:3], CMP_PLANS):
+        _cmp_card(col, name + (" (기준)" if name == CMP_PLAN1 else ""), [
+            ("계획", f(totals[name])),
+            ("실적−계획", fd(act_total, totals[name])),
+            ("계획대비", fr(act_total, totals[name])),
+        ], CMP_COLORS[name], emphasize=name != CMP_PLAN1)
+    _cmp_card(cols[3], act_name, [
+        (act_name, f(act_total)),
+        ("①과 차이", fd(act_total, base)),
+        ("①대비", fr(act_total, base)),
+    ], CMP_COLORS[CMP_ACT], emphasize=True)
     st.write("")
 
-    # ── 계획별 대비 요약 ──
-    st.markdown(f"**🎯 계획대비 실적 요약 ({unit})**")
+    # ── 요약표 ──
+    headers = ["계획", f"{period} 계획", f"{period} {act_name}", "차이(실적−계획)", "계획대비"]
+    if end_m == 12:
+        headers += ["12월 계획", "12월 예상실적", "12월 차이", "12월 계획대비"]
     rows = []
     for name in CMP_PLANS:
         s = series[name]
-        rows.append([
-            name if name == CMP_PLAN1 else f"⭐ {name}",
-            f(totals[name]), f(act_total), fd(act_total, totals[name]), fr(act_total, totals[name]),
-            f(s.get(12)), f(actual.get(12)), fd(actual.get(12), s.get(12)), fr(actual.get(12), s.get(12)),
-        ])
-    _cmp_html_table(
-        ["계획", "연간 계획", "연간 실적", "차이(실적-계획)", "달성률",
-         "12월 계획", "12월 실적", "12월 차이", "12월 달성률"],
-        rows, row_bg={1: CMP_BG[CMP_PLAN2], 2: CMP_BG[CMP_PLAN3]}, bold_rows=(1, 2))
+        row = [name, f(totals[name]), f(act_total), fd(act_total, totals[name]), fr(act_total, totals[name])]
+        if end_m == 12:
+            row += [f(s.get(12)), f(actual.get(12)), fd(actual.get(12), s.get(12)),
+                    fr(actual.get(12), s.get(12))]
+        rows.append(row)
+    _cmp_html_table(headers, rows, bold_rows=(1, 2), shade_rows=(1, 2))
+    st.caption(f"①② 출처: {plan_source}" + (f" · 12월 = {kind[12]}" if end_m == 12 and 12 in kind else ""))
 
-    gaps = {name: abs(act_total - v) / v * 100 for name, v in totals.items()
-            if not pd.isna(v) and v and not pd.isna(act_total)}
-    if len(gaps) == 3:
-        closest = min(gaps, key=gaps.get)
-        text = " · ".join(f"{n} {act_total / totals[n] * 100:.1f}%" for n in CMP_PLANS)
-        st.info(f"연간 달성률: {text}. 실적에 가장 가까운 계획은 **{closest}** "
-                f"(오차 {gaps[closest]:.2f}%)입니다.")
-    st.caption(f"12월 실적 = {kind.get(12, '-')} · ①② 출처: {plan_source}")
+    cfg = dict(displaylogo=False)
 
-    # ── 그래프 ──
-    names = CMP_PLANS + [CMP_ACT]
-    annual = [totals[CMP_PLAN1], totals[CMP_PLAN2], totals[CMP_PLAN3], act_total]
-    fig_a = go.Figure(go.Bar(
-        x=names, y=[None if pd.isna(v) else v / div for v in annual],
-        marker_color=[CMP_COLORS[n] for n in names],
-        text=[f(v) for v in annual], textposition="outside",
-        hovertemplate="%{x}<br>%{y:,.0f} " + unit + "<extra></extra>"))
-    fig_a.update_layout(**CHART_LAYOUT)
-    fig_a.update_layout(title=f"{CMP_YEAR}년 연간 계획 vs 실적 ({unit})", height=400,
-                        yaxis_rangemode="tozero", showlegend=False, hovermode="closest")
-    top = max([v / div for v in annual if not pd.isna(v)], default=0)
-    if top:
-        fig_a.update_yaxes(range=[0, top * 1.12])
-    st.plotly_chart(fig_a, use_container_width=True, config=dict(displaylogo=False),
-                    key=f"{key_prefix}_fig_annual")
+    # ── 그래프 1: 계획별 누적 비교 ──
+    st.markdown(f"**{period} 계획 vs {act_name} ({unit})**")
+    top = max([v / div for v in list(totals.values()) + [act_total] if not pd.isna(v)], default=0)
+    for col, name in zip(st.columns(3), CMP_PLANS):
+        vals = [totals[name], act_total]
+        fig = go.Figure(go.Bar(
+            x=["계획", act_name], y=[None if pd.isna(v) else v / div for v in vals],
+            marker_color=[CMP_COLORS[name], CMP_COLORS[CMP_ACT]], width=0.6,
+            text=[f(v) for v in vals], textposition="outside", cliponaxis=False,
+            textfont=dict(size=13), hovertemplate="%{x} %{y:,.0f} " + unit + "<extra></extra>"))
+        fig.update_layout(**CHART_LAYOUT)
+        fig.update_layout(
+            title=dict(text=f"{name}<br><span style='font-size:13px'>계획대비 {fr(act_total, totals[name])} "
+                            f"({fd(act_total, totals[name])})</span>", x=0.5, xanchor="center",
+                       font=dict(size=15, color="#1F3A5F")),
+            height=380, showlegend=False, hovermode="closest", margin=dict(t=80, b=40, l=20, r=20))
+        fig.update_yaxes(range=[0, top * 1.15 if top else 1], showticklabels=False, showgrid=False)
+        col.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_total_{name}")
 
-    fig_m = go.Figure()
+    # ── 그래프 2: 계획별 월별 비교 ──
+    st.markdown(f"**월별 계획 vs {act_name} ({unit})** · 막대 위 숫자는 계획대비 %")
+    x = [f"{m}월" for m in months]
+    m_top = max([s[m] / div for s in list(series.values()) + [actual] for m in months if m in s], default=0)
     for name in CMP_PLANS:
-        fig_m.add_trace(go.Bar(
-            x=MONTH_KR, y=[series[name][m] / div if m in series[name] else None for m in range(1, 13)],
-            name=name, marker_color=CMP_COLORS[name],
-            hovertemplate="%{y:,.0f}"))
-    fig_m.add_trace(go.Scatter(
-        x=MONTH_KR, y=[actual[m] / div if m in actual else None for m in range(1, 13)],
-        name=CMP_ACT, mode="lines+markers", line=dict(color=CMP_COLORS[CMP_ACT], width=3),
-        marker=dict(size=8), hovertemplate="%{y:,.0f}"))
-    fig_m.update_layout(**CHART_LAYOUT)
-    fig_m.update_layout(title=f"월별 계획 vs 실적 ({unit})", barmode="group", height=440,
-                        yaxis_rangemode="tozero", margin=dict(t=50, b=80))
-    st.plotly_chart(fig_m, use_container_width=True, config=dict(displaylogo=False),
-                    key=f"{key_prefix}_fig_month")
+        s = series[name]
+        fig = go.Figure()
+        fig.add_trace(go.Bar(
+            x=x, y=[s[m] / div if m in s else None for m in months], name=name,
+            marker_color=CMP_COLORS[name], hovertemplate="%{y:,.0f}"))
+        fig.add_trace(go.Bar(
+            x=x, y=[actual[m] / div if m in actual else None for m in months], name=act_name,
+            marker_color=CMP_COLORS[CMP_ACT], hovertemplate="%{y:,.0f}",
+            text=[fr(actual.get(m), s.get(m)) if m in actual else "" for m in months],
+            textposition="outside", textangle=0, cliponaxis=False, textfont=dict(size=11)))
+        fig.update_layout(**CHART_LAYOUT)
+        fig.update_layout(
+            title=dict(text=f"{name} vs {act_name}", font=dict(size=14, color="#1F3A5F")),
+            barmode="group", bargap=0.28, bargroupgap=0.05, height=320,
+            margin=dict(t=70, b=40, l=70, r=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        fig.update_yaxes(range=[0, m_top * 1.15 if m_top else 1], tickformat=",")
+        st.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_month_{name}")
 
     # ── 월별 표 ──
-    st.markdown(f"**📋 월별 계획대비 실적 ({unit})**")
+    st.markdown(f"**월별 계획대비 {act_name} ({unit})**")
     rows = []
-    for m in range(1, 13):
+    for m in months:
         a = actual.get(m)
-        row = [f"{m}월", f(p1.get(m)), f(p2.get(m)), f(p3.get(m)), f(a)]
-        for s in (p1, p2, p3):
-            row += [fd(a, s.get(m)), fr(a, s.get(m))]
-        row.append(kind.get(m, "-"))
-        rows.append(row)
-    row = ["합계", f(totals[CMP_PLAN1]), f(totals[CMP_PLAN2]), f(totals[CMP_PLAN3]), f(act_total)]
-    for name in CMP_PLANS:
-        row += [fd(act_total, totals[name]), fr(act_total, totals[name])]
-    row.append("")
-    rows.append(row)
+        row = [f"{m}월"] + [f(series[n].get(m)) for n in CMP_PLANS] + [f(a)]
+        for n in CMP_PLANS:
+            row += [fd(a, series[n].get(m)), fr(a, series[n].get(m))]
+        rows.append(row + [kind.get(m, "-")])
+    row = ["합계"] + [f(totals[n]) for n in CMP_PLANS] + [f(act_total)]
+    for n in CMP_PLANS:
+        row += [fd(act_total, totals[n]), fr(act_total, totals[n])]
+    rows.append(row + [""])
     _cmp_html_table(
-        ["월", CMP_PLAN1, CMP_PLAN2, CMP_PLAN3, CMP_ACT,
-         "①대비", "①달성률", "②대비", "②달성률", "③대비", "③달성률", "실적 구분"],
-        rows, row_bg={12: "#e2e8f0"}, bold_rows=(12,),
-        col_bg={2: CMP_BG[CMP_PLAN2], 3: CMP_BG[CMP_PLAN3], 4: CMP_BG[CMP_ACT]})
+        ["월", *CMP_PLANS, act_name, "①차이", "①대비", "②차이", "②대비", "③차이", "③대비", "구분"],
+        rows, bold_rows=(len(rows) - 1,), shade_rows=(len(rows) - 1,), shade_cols=(4,))
     st.write("")
 
     # ── 엑셀 저장 ──
-    out = pd.DataFrame({"월": list(range(1, 13))})
-    for name, s in list(series.items()) + [(CMP_ACT, actual)]:
-        out[f"{name}({unit})"] = [s[m] / div if m in s else np.nan for m in range(1, 13)]
+    out = pd.DataFrame({"월": months})
+    for name, s in list(series.items()) + [(act_name, actual)]:
+        out[f"{name}({unit})"] = [s[m] / div if m in s else np.nan for m in months]
     for name in CMP_PLANS:
-        out[f"실적-{name}({unit})"] = out[f"{CMP_ACT}({unit})"] - out[f"{name}({unit})"]
-    out["실적 구분"] = [kind.get(m, "") for m in range(1, 13)]
+        out[f"실적-{name}({unit})"] = out[f"{act_name}({unit})"] - out[f"{name}({unit})"]
+    out["구분"] = [kind.get(m, "") for m in months]
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        out.to_excel(writer, sheet_name="2026 실적비교", index=False)
+        out.to_excel(writer, sheet_name=f"{end_m}월 누적", index=False)
     st.download_button("⬇️ 2026년 실적 비교 엑셀 다운로드", data=buf.getvalue(),
-        file_name="2026년_실적비교.xlsx",
+        file_name=f"2026년_실적비교_{end_m}월누적.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"{key_prefix}_dl")
-
-
-def render_compare_tab():
-    st.markdown("### 📊 2026년 실적 비교")
-    st.markdown("""
-    <div class="info-box">
-    <b>① 사업계획 제출</b>(기본 기준) · <b>② 마케팅팀 계획</b> · <b>③ 실적 추정</b> 대비 2026년 실적을 비교합니다.<br>
-    실적 = 1~11월 실적 + 12월 <b>기온분리 시뮬레이션</b> 값
-    </div>
-    """, unsafe_allow_html=True)
-
-    saved = st.session_state.get("split_dec_2026")
-    dec_mj, label = None, ""
-    if saved:
-        dec_mj = saved["mj"]
-        label = (f"기온분리(1~{saved['day']}일 {saved['d1']:+.1f}℃, "
-                 f"이후 {saved['d2']:+.1f}℃)")
-        st.success(f"12월 값에 '총 공급량 예측 → 기온분리' 결과를 반영했습니다: "
-                   f"{dec_mj:,.0f} MJ · Δ{saved['d1']:+.1f} / Δ{saved['d2']:+.1f}℃")
-
-    manual = st.checkbox("12월 값 직접 입력", key="cmp_manual")
-    if manual:
-        v = st.number_input("12월 공급량 (MJ)", min_value=0, step=1_000_000,
-                            value=int(round(dec_mj)) if dec_mj else 0, key="cmp_manual_mj")
-        if v > 0:
-            dec_mj, label = float(v), "직접 입력"
-    if dec_mj is None:
-        st.warning("아직 12월 기온분리 값이 없어 ③ 추정값을 임시로 넣었습니다. "
-                   "'🧮 총 공급량 예측'에서 예측 기간을 2026년으로 실행하면 자동 반영됩니다. "
-                   "(새로고침하면 다시 실행해야 합니다)")
-
-    render_plan_compare(dec_mj, label, "cmp_tab")
+        key="cmp_dl")
 
 
 def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
@@ -4097,18 +4104,11 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
     split_out = render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
                                           x_train, y_train)
 
-    # ── 계획대비 실적 시뮬레이션 (2026년 12월 = 위 기온분리 값) ──
-    st.markdown('<div class="sub">📊 계획대비 실적 시뮬레이션</div>', unsafe_allow_html=True)
-    sel_ym = st.session_state.get("tot_split_ym")
-    saved = st.session_state.get("split_dec_2026")
-    if split_out is not None and saved and sel_ym and tuple(sel_ym) == (CMP_YEAR, 12):
-        st.caption("2026년 실적 = 1–11월 실적 + 위에서 계산한 12월 기온분리 값")
-        render_plan_compare(
-            saved["mj"],
-            f"기온분리(1~{saved['day']}일 {saved['d1']:+.1f}℃, 이후 {saved['d2']:+.1f}℃)",
-            "cmp_split")
-    else:
-        st.info("예측 기간에 2026년 12월을 넣고, 기온분리의 분석 월을 '2026년 12월'로 선택하면 표시됩니다.")
+    # ── 2026년 실적 비교 (12월 = 위에서 '적용'한 값) ──
+    st.markdown("---")
+    st.markdown("### 📊 2026년 실적 비교")
+    render_plan_compare()
+    st.markdown("---")
 
     with st.expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
         st.plotly_chart(_make_scatter_chart(x_train, y_train, "총 공급량 — 기온 vs 공급량",
@@ -4168,7 +4168,6 @@ def main():
             "⚖️ 판매량 vs 공급량",
             "🧊 냉방용 Simulation",
             "🧮 총 공급량 예측",
-            "📊 2026년 실적 비교",
         ]
         selected_menu = st.radio(
             "분석 메뉴", options=menu_options,
@@ -5234,10 +5233,6 @@ D~O열: 상품별 1~12월 실적 추정값
     # ═══ 총 공급량 예측 ═══
     elif selected_menu == menu_options[7]:
         render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df)
-
-    # ═══ 2026년 실적 비교 ═══
-    elif selected_menu == menu_options[8]:
-        render_compare_tab()
 
     # ═══ TAB 4: 판매량 예측 (냉방용) ═══
     elif selected_menu == menu_options[4]:
