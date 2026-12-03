@@ -3450,9 +3450,9 @@ CMP_PLAN2 = "② 마케팅팀 계획"
 CMP_PLAN3 = "③ 실적 추정"
 CMP_ACT = "실적(시뮬레이션)"
 CMP_PLANS = [CMP_PLAN1, CMP_PLAN2, CMP_PLAN3]
-CMP_COLORS = {CMP_PLAN1: "#C3CAD4", CMP_PLAN2: "#8EA6BF", CMP_PLAN3: "#5F7F9E", CMP_ACT: "#1F3A5F"}
+CMP_COLORS = {CMP_PLAN1: "#F2A900", CMP_PLAN2: "#6CC08B", CMP_PLAN3: "#A893DE", CMP_ACT: "#1A73E8"}
 SRC_DAILY = "일별 공급량 합계"
-SRC_MONTHLY = "월별 상품 실적([new ver])"
+SRC_MONTHLY = "월별 상품별 분배 실적"
 
 
 def _cmp_num(v):
@@ -3627,7 +3627,8 @@ def _cmp_card(col, title, lines, accent, emphasize=False):
         f'<div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; '
         f'padding:5px 0; border-top:1px solid #EEF1F5;">'
         f'<span style="font-size:0.8rem; color:#6B7785; white-space:nowrap;">{label}</span>'
-        f'<span style="font-size:1.25rem; font-weight:700; color:#1F2937; white-space:nowrap;">{value}</span></div>'
+        f'<span style="font-size:1.25rem; font-weight:700; white-space:nowrap; '
+        f'color:{CMP_COLORS[CMP_ACT] if label in ("실적", "예상실적") else "#1F2937"};">{value}</span></div>'
         for label, value in lines)
     bg = "#F5F8FB" if emphasize else "#FFFFFF"
     col.markdown(
@@ -3769,22 +3770,16 @@ def render_plan_compare():
     totals = {name: total(s) for name, s in series.items()}
     act_total = total(actual)
     act_name = "예상실적" if end_m == 12 else "실적"
-    base = totals[CMP_PLAN1]
 
     # ── 카드 ──
     st.markdown(f"**{CMP_YEAR}년 {period} 계획대비 {act_name} ({unit})**")
-    cols = st.columns(4)
-    for col, name in zip(cols[:3], CMP_PLANS):
+    for col, name in zip(st.columns(3), CMP_PLANS):
         _cmp_card(col, name + (" (기준)" if name == CMP_PLAN1 else ""), [
             ("계획", f(totals[name])),
+            (act_name, f(act_total)),
             ("실적−계획", fd(act_total, totals[name])),
             ("계획대비", fr(act_total, totals[name])),
         ], CMP_COLORS[name], emphasize=name != CMP_PLAN1)
-    _cmp_card(cols[3], act_name, [
-        (act_name, f(act_total)),
-        ("①과 차이", fd(act_total, base)),
-        ("①대비", fr(act_total, base)),
-    ], CMP_COLORS[CMP_ACT], emphasize=True)
     st.write("")
 
     # ── 요약표 ──
@@ -3809,17 +3804,21 @@ def render_plan_compare():
     top = max([v / div for v in list(totals.values()) + [act_total] if not pd.isna(v)], default=0)
     for col, name in zip(st.columns(3), CMP_PLANS):
         vals = [totals[name], act_total]
+        col.markdown(
+            f'<div style="text-align:center; line-height:1.45; padding-top:6px;">'
+            f'<div style="font-size:1.1rem; font-weight:700; color:#1F2937;">{name}</div>'
+            f'<div style="font-size:1.9rem; font-weight:800; color:{CMP_COLORS[CMP_ACT]};">'
+            f'계획대비 {fr(act_total, totals[name])}</div>'
+            f'<div style="font-size:1.15rem; font-weight:700; color:#4B5563;">'
+            f'({fd(act_total, totals[name])} {unit})</div></div>', unsafe_allow_html=True)
         fig = go.Figure(go.Bar(
             x=["계획", act_name], y=[None if pd.isna(v) else v / div for v in vals],
             marker_color=[CMP_COLORS[name], CMP_COLORS[CMP_ACT]], width=0.6,
             text=[f(v) for v in vals], textposition="outside", cliponaxis=False,
-            textfont=dict(size=13), hovertemplate="%{x} %{y:,.0f} " + unit + "<extra></extra>"))
+            textfont=dict(size=15), hovertemplate="%{x} %{y:,.0f} " + unit + "<extra></extra>"))
         fig.update_layout(**CHART_LAYOUT)
         fig.update_layout(
-            title=dict(text=f"{name}<br><span style='font-size:13px'>계획대비 {fr(act_total, totals[name])} "
-                            f"({fd(act_total, totals[name])})</span>", x=0.5, xanchor="center",
-                       font=dict(size=15, color="#1F3A5F")),
-            height=380, showlegend=False, hovermode="closest", margin=dict(t=80, b=40, l=20, r=20))
+            height=340, showlegend=False, hovermode="closest", margin=dict(t=30, b=40, l=20, r=20))
         fig.update_yaxes(range=[0, top * 1.15 if top else 1], showticklabels=False, showgrid=False)
         col.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_total_{name}")
 
@@ -3840,7 +3839,7 @@ def render_plan_compare():
             textposition="outside", textangle=0, cliponaxis=False, textfont=dict(size=11)))
         fig.update_layout(**CHART_LAYOUT)
         fig.update_layout(
-            title=dict(text=f"{name} vs {act_name}", font=dict(size=14, color="#1F3A5F")),
+            title=dict(text=f"{name} vs {act_name}", font=dict(size=15, color="#1F2937")),
             barmode="group", bargap=0.28, bargroupgap=0.05, height=320,
             margin=dict(t=70, b=40, l=70, r=20),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
