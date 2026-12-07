@@ -3553,28 +3553,30 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         hist = temp_daily[temp_daily["월"].isin(near)][["최저", "최고", "평균기온"]].dropna()
         hist = hist[hist["최저"] <= hist["최고"]]
     fit_ok = len(hist) >= 60
-    coef = intercept = None
+    w = None
     if fit_ok:
-        _lm = LinearRegression().fit(hist[["최저", "최고"]].values, hist["평균기온"].values)
-        coef, intercept = _lm.coef_, float(_lm.intercept_)
-        _pred = _lm.predict(hist[["최저", "최고"]].values)
+        # 평균기온 = 최저 + w × (최고 − 최저): 최저=최고인 날은 평균도 그 값이 되고, 평균은 항상 최저~최고 사이
+        _dx = (hist["최고"] - hist["최저"]).values
+        _dy = (hist["평균기온"] - hist["최저"]).values
+        w = float(np.clip(np.sum(_dx * _dy) / np.sum(_dx ** 2), 0.0, 1.0)) if np.sum(_dx ** 2) > 0 else 0.5
+        _pred = hist["최저"].values + w * _dx
         mae_fit = float(np.mean(np.abs(_pred - hist["평균기온"].values)))
         mae_simple = float(np.mean(np.abs((hist["최저"] + hist["최고"]).values / 2 - hist["평균기온"].values)))
         r2_fit = float(r2_score(hist["평균기온"].values, _pred))
-    methods = ["시트 이력 분석 (최저·최고 → 평균기온 회귀)", "단순평균 ((최저+최고)÷2)"] if fit_ok \
+    methods = ["시트 이력 분석 (최저·최고 → 평균기온)", "단순평균 ((최저+최고)÷2)"] if fit_ok \
         else ["단순평균 ((최저+최고)÷2)"]
     method = st.radio("예보일 평균기온 계산 방식", methods, horizontal=True, key="tot_detail_method")
     use_fit = fit_ok and method.startswith("시트")
 
     def _avg_temp(lo, hi):
         if use_fit:
-            return float(coef[0] * lo + coef[1] * hi + intercept)
+            return float(lo + w * (hi - lo))
         return (lo + hi) / 2
 
     if fit_ok:
         st.caption(
             f"📐 시트의 일별 기온 {len(hist):,}일({', '.join(str(m) for m in sorted(near))}월)을 분석한 환산식: "
-            f"평균기온 = {coef[0]:.3f}×최저 + {coef[1]:.3f}×최고 {intercept:+.2f} "
+            f"평균기온 = 최저 + {w:.3f} × (최고 − 최저) · 최저와 최고가 같으면 그 값 그대로 "
             f"(R²={r2_fit:.3f}, 평균오차 {mae_fit:.2f}℃ · 단순평균 평균오차 {mae_simple:.2f}℃)")
     else:
         st.caption("시트에서 일별 최저·최고기온 이력을 충분히 읽지 못해 단순평균으로 계산합니다.")
@@ -3683,28 +3685,38 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                   if int(y) == year and int(m) == month), None)
     month_normal = float(result["Normal"].iloc[row_i]) if row_i is not None else None
 
-    # ── 월 합계 박스 (① 실적 · ② 예보 평균기온 → 3차식 · ③ 선택 Δ°C → 3차식 · 합계) ──
+    # ── 12월 전체 박스: 실적 / 평균기온 예상 / 앞 구간 / 뒤 구간 / 합계 ──
     def _box(col, title, value, sub, bg, border):
         col.markdown(
-            f'<div style="background:{bg}; border-radius:8px; padding:12px 16px; text-align:center; '
+            f'<div style="background:{bg}; border-radius:8px; padding:12px 10px; text-align:center; '
             f'border:2px solid {border};"><div style="font-size:0.85rem; font-weight:600;">{title}</div>'
-            f'<div style="font-size:1.4rem; font-weight:700; color:#1f2937;">{value:,.0f}</div>'
+            f'<div style="font-size:1.35rem; font-weight:700; color:#1f2937;">{value:,.0f}</div>'
             f'<div style="font-size:0.75rem; margin-top:4px;">{sub}&nbsp;</div></div>', unsafe_allow_html=True)
 
-    st.markdown(f"**📊 {year}년 {month}월 상세 기온분리 — 총 공급량 (MJ)**")
-    b1, b2, b3, b4 = st.columns(4)
-    _box(b1, "① 실제 실적", sums["실적"], f"{_rng('실적')} · {cnts['실적']}일", "#F3F4F6", "#9AA3AF")
-    _box(b2, "② 예측 평균기온 → 3차식", sums["예보"], f"{_rng('예보')} · {cnts['예보']}일", "#E8F1FD", "#1A73E8")
-    dlt_txt = (f"Δ{d_front:+.1f}" if d_front == d_back or split_day >= n_days
-               else f"Δ{d_front:+.1f} / Δ{d_back:+.1f}")
-    _box(b3, f"③ 선택 기온({dlt_txt}℃) → 3차식", sums["Normal+Δ"],
-         f"{_rng('Normal+Δ')} · {cnts['Normal+Δ']}일", "#F5F8FC", "#9DC0EE")
-    sub_total = ""
+    rem_all = daily[daily["구분"] == "Normal+Δ"]
+    boxes = []
+    if cnts["실적"]:
+        boxes.append(("실제 실적", sums["실적"], f"{_rng('실적')} · {cnts['실적']}일", "#F3F4F6", "#9AA3AF"))
+    if cnts["예보"]:
+        boxes.append(("평균기온 예상 공급량", sums["예보"], f"{_rng('예보')} · {cnts['예보']}일",
+                      "#E8F1FD", "#1A73E8"))
+    for grp, dlt, bg, bd in ((rem_all[rem_all["일"] <= split_day], d_front, "#F5F8FC", "#9DC0EE"),
+                             (rem_all[rem_all["일"] > split_day], d_back, "#F9FAFB", "#C5CCD6")):
+        if not grp.empty:
+            boxes.append((f"{month}월 {int(grp['일'].min())}~{int(grp['일'].max())}일 공급량",
+                          float(grp["공급량"].sum()), f"Δ{dlt:+.1f}℃ · {len(grp)}일", bg, bd))
     diff_total = None
+    sub_total = ""
     if month_normal and month_normal > 0:
         diff_total = month_total - month_normal
         sub_total = f"Normal 대비 {diff_total:+,.0f} ({(month_total / month_normal - 1) * 100:+.1f}%)"
-    _box(b4, "합계 (① + ② + ③)", month_total, sub_total, "#EAF6EE", "#2E9E5B")
+
+    st.markdown(f"**📊 {year}년 {month}월 상세 기온분리 — 총 공급량 (MJ)**")
+    circled = ["①", "②", "③", "④", "⑤"]
+    cols = st.columns(len(boxes) + 1)
+    for i, (title, val, sub, bg, bd) in enumerate(boxes):
+        _box(cols[i], f"{circled[i]} {title}", val, sub, bg, bd)
+    _box(cols[-1], f"{month}월 합계", month_total, sub_total, "#EAF6EE", "#2E9E5B")
     st.write("")
 
     # ── ③ 구간표 (Normal+Δ 날짜) ──
@@ -3738,7 +3750,7 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         bcol.button("✔ 적용됨" if applied else "상세 기온분리 적용", key="btn_apply_detail",
                     type="primary" if applied else "secondary", use_container_width=True,
                     on_click=_apply_detail_value, args=(month_total, detail_label))
-        st.caption("☝️ 상세 기온분리를 적용해야 이 영역 맨 아래 '2026년 실적 비교'가 표시됩니다.")
+        st.caption("☝️ 상세 기온분리를 적용해야 바로 아래 '2026년 실적 비교'가 표시됩니다.")
 
     if row_i is not None and diff_total is not None:
         year_normal = float(result[result["연"] == year]["Normal"].sum())
@@ -3748,6 +3760,15 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                 f"{year_normal:,.0f} → {year_normal + diff_total:,.0f} MJ ({diff_total:+,.0f} MJ) 입니다. "
                 f"(다른 달은 Normal)")
 
+    # ── 2026년 실적 비교 (상세 기온분리 합계를 12월 예상실적으로 사용) ──
+    st.markdown("---")
+    st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
+    if not (year == CMP_YEAR and month == 12):
+        st.info("상세 기온분리의 분석 월을 '2026년 12월'로 선택해주세요.")
+    elif not st.session_state.get(DETAIL_APPLY_KEY):
+        st.info("👆 위 '상세 기온분리 적용'을 선택하면 실적 비교가 표시됩니다.")
+    else:
+        render_plan_compare(applied=st.session_state[DETAIL_APPLY_KEY], key_suffix="_d")
     # ── 일별 그래프 ──
     colors = {"실적": "#6B7280", "예보": "#1A73E8", "Normal+Δ": "#9DC0EE"}
     fig = go.Figure()
@@ -3784,15 +3805,6 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                f"Normal 기온은 {', '.join(str(y) for y in used_years)}년 {month}월 같은 날짜의 평균입니다. "
                "위 월 단위 모형(Normal·기온분리)과는 계산 방식이 달라 값이 다를 수 있습니다.")
 
-    # ── 2026년 실적 비교 (상세 기온분리 합계를 12월 예상실적으로 사용) ──
-    st.markdown("---")
-    st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
-    if not (year == CMP_YEAR and month == 12):
-        st.info("상세 기온분리의 분석 월을 '2026년 12월'로 선택해주세요.")
-    elif not st.session_state.get(DETAIL_APPLY_KEY):
-        st.info("👆 위 '상세 기온분리 적용'을 선택하면 실적 비교가 표시됩니다.")
-    else:
-        render_plan_compare(applied=st.session_state[DETAIL_APPLY_KEY], key_suffix="_d")
     return daily
 
 
