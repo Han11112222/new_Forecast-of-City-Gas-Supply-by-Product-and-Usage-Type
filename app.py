@@ -3659,7 +3659,8 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         t_min = t_max = normal_t = np.nan
         dlt = 0.0
         if d <= last_actual and date in actual_map:
-            kind, temp, supply = "실적", np.nan, actual_map[date]
+            _ta = temp_daily[(temp_daily["연"] == year) & (temp_daily["월"] == month) & (temp_daily["일"] == d)]["평균기온"]
+            kind, temp, supply = "실적", (float(_ta.iloc[0]) if len(_ta) and pd.notna(_ta.iloc[0]) else np.nan), actual_map[date]
         else:
             lo, hi = fc_lookup.get(d, (np.nan, np.nan))
             if pd.notna(lo) and pd.notna(hi):
@@ -3671,7 +3672,8 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                 kind, temp = "Normal+Δ", normal_t + dlt
             supply = float(_predict([temp])[0])
         rows.append({"일": d, "구분": kind, "최저": t_min, "최고": t_max, "기온": temp,
-                     "Normal기온": normal_t, "Δ": dlt, "공급량": supply})
+                     "Normal기온": normal_t, "Δ": dlt, "공급량": supply,
+                     "Normal참고": float(normal_by_day.get(d, month_fallback))})
     daily = pd.DataFrame(rows)
 
     def _rng(kind):
@@ -3720,27 +3722,30 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         _box(cols[-1], f"{month}월 합계", month_total, sub_total, "#EAF6EE", "#2E9E5B")
         st.write("")
 
-    _boxes_below = (year == CMP_YEAR and month == 12)
-    if not _boxes_below:
-        _render_boxes()
+    _render_boxes()
 
-    # ── ③ 구간표 (Normal+Δ 날짜) ──
-    rem = daily[daily["구분"] == "Normal+Δ"]
-    if not rem.empty:
-        seg_rows = []
-        for name, grp in (("앞 구간", rem[rem["일"] <= split_day]), ("뒤 구간", rem[rem["일"] > split_day])):
-            if grp.empty:
-                continue
-            seg_rows.append({
-                "구간": f"{month}월 {int(grp['일'].min())}~{int(grp['일'].max())}일",
-                "일수": f"{len(grp)}", "Normal 기온": f"{grp['Normal기온'].mean():.1f}",
-                "Δ°C": f"{grp['Δ'].mean():+.1f}", "적용 기온": f"{grp['기온'].mean():.1f}",
-                "공급량(MJ)": float(grp["공급량"].sum())})
-        seg_rows.append({
-            "구간": "합계", "일수": f"{len(rem)}", "Normal 기온": f"{rem['Normal기온'].mean():.1f}",
-            "Δ°C": f"{rem['Δ'].mean():+.2f}", "적용 기온": f"{rem['기온'].mean():.1f}",
-            "공급량(MJ)": float(rem["공급량"].sum())})
-        render_centered_table(pd.DataFrame(seg_rows), int_cols=["공급량(MJ)"], extra_class="gray-head")
+    # ── 구간표: 월 전체 (실제 실적 / 평균기온 예상 / Normal+Δ 구간 / 합계) ──
+    def _seg(label, grp, delta_txt):
+        tt = grp["기온"].dropna()
+        return {"구간": label, "일수": f"{len(grp)}", "Normal 기온": f"{grp['Normal참고'].mean():.1f}",
+                "Δ°C": delta_txt, "적용 기온": ("-" if tt.empty else f"{tt.mean():.1f}"),
+                "공급량(MJ)": float(grp["공급량"].sum())}
+
+    seg_rows = []
+    g = daily[daily["구분"] == "실적"]
+    if not g.empty:
+        seg_rows.append(_seg(f"① 실제 실적 {month}월 {int(g['일'].min())}~{int(g['일'].max())}일", g, "-"))
+    g = daily[daily["구분"] == "예보"]
+    if not g.empty:
+        seg_rows.append(_seg(f"② 평균기온 예상 {month}월 {int(g['일'].min())}~{int(g['일'].max())}일", g, "-"))
+    n_i = 3
+    for grp, dlt in ((rem_all[rem_all["일"] <= split_day], d_front), (rem_all[rem_all["일"] > split_day], d_back)):
+        if not grp.empty:
+            seg_rows.append(_seg(f"{['①','②','③','④','⑤'][n_i - 1]} {month}월 {int(grp['일'].min())}~{int(grp['일'].max())}일",
+                                 grp, f"{dlt:+.1f}"))
+            n_i += 1
+    seg_rows.append(_seg(f"{month}월 합계", daily, "-"))
+    render_centered_table(pd.DataFrame(seg_rows), int_cols=["공급량(MJ)"], extra_class="gray-head")
 
     if row_i is not None and diff_total is not None:
         year_normal = float(result[result["연"] == year]["Normal"].sum())
@@ -3760,7 +3765,6 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                         f"이후 Δ{d_front:+.1f}/{d_back:+.1f}℃")
         st.session_state[DETAIL_APPLY_KEY] = {"mj": float(month_total), "label": detail_label}
         st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
-        _render_boxes()
         render_plan_compare(applied=st.session_state[DETAIL_APPLY_KEY], key_suffix="_d")
 
     # ── 일별 그래프 ──
