@@ -3711,13 +3711,18 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         diff_total = month_total - month_normal
         sub_total = f"Normal 대비 {diff_total:+,.0f} ({(month_total / month_normal - 1) * 100:+.1f}%)"
 
-    st.markdown(f"**📊 {year}년 {month}월 상세 기온분리 — 총 공급량 (MJ)**")
-    circled = ["①", "②", "③", "④", "⑤"]
-    cols = st.columns(len(boxes) + 1)
-    for i, (title, val, sub, bg, bd) in enumerate(boxes):
-        _box(cols[i], f"{circled[i]} {title}", val, sub, bg, bd)
-    _box(cols[-1], f"{month}월 합계", month_total, sub_total, "#EAF6EE", "#2E9E5B")
-    st.write("")
+    def _render_boxes():
+        st.markdown(f"**📊 {year}년 {month}월 상세 기온분리 — 총 공급량 (MJ)**")
+        circled = ["①", "②", "③", "④", "⑤"]
+        cols = st.columns(len(boxes) + 1)
+        for i, (title, val, sub, bg, bd) in enumerate(boxes):
+            _box(cols[i], f"{circled[i]} {title}", val, sub, bg, bd)
+        _box(cols[-1], f"{month}월 합계", month_total, sub_total, "#EAF6EE", "#2E9E5B")
+        st.write("")
+
+    _boxes_below = (year == CMP_YEAR and month == 12)
+    if not _boxes_below:
+        _render_boxes()
 
     # ── ③ 구간표 (Normal+Δ 날짜) ──
     rem = daily[daily["구분"] == "Normal+Δ"]
@@ -3737,21 +3742,6 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
             "공급량(MJ)": float(rem["공급량"].sum())})
         render_centered_table(pd.DataFrame(seg_rows), int_cols=["공급량(MJ)"], extra_class="gray-head")
 
-    # ── 상세 기온분리 적용 (기온분리와 별개로 동작) ──
-    if year == CMP_YEAR and month == 12:
-        applied = st.session_state.get(DETAIL_APPLY_KEY)
-        if applied and abs(applied["mj"] - month_total) >= 0.5:
-            st.session_state.pop(DETAIL_APPLY_KEY, None)
-            applied = None
-            st.warning("값이 바뀌어 12월 선택이 해제되었습니다. 상세 기온분리를 다시 적용해주세요.")
-        detail_label = (f"상세 기온분리 (실적~{last_actual}일, 예보~{fc_end}일, "
-                        f"이후 Δ{d_front:+.1f}/{d_back:+.1f}℃)")
-        _, bcol = st.columns([4, 1])
-        bcol.button("✔ 적용됨" if applied else "상세 기온분리 적용", key="btn_apply_detail",
-                    type="primary" if applied else "secondary", use_container_width=True,
-                    on_click=_apply_detail_value, args=(month_total, detail_label))
-        st.caption("☝️ 상세 기온분리를 적용해야 바로 아래 '2026년 실적 비교'가 표시됩니다.")
-
     if row_i is not None and diff_total is not None:
         year_normal = float(result[result["연"] == year]["Normal"].sum())
         n_months = int((result["연"] == year).sum())
@@ -3760,15 +3750,19 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                 f"{year_normal:,.0f} → {year_normal + diff_total:,.0f} MJ ({diff_total:+,.0f} MJ) 입니다. "
                 f"(다른 달은 Normal)")
 
-    # ── 2026년 실적 비교 (상세 기온분리 합계를 12월 예상실적으로 사용) ──
+    # ── 2026년 실적 비교 (상세 기온분리 12월 합계를 ③ 실적 추정 등 12월 예상실적으로 자동 사용) ──
     st.markdown("---")
-    st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
     if not (year == CMP_YEAR and month == 12):
-        st.info("상세 기온분리의 분석 월을 '2026년 12월'로 선택해주세요.")
-    elif not st.session_state.get(DETAIL_APPLY_KEY):
-        st.info("👆 위 '상세 기온분리 적용'을 선택하면 실적 비교가 표시됩니다.")
+        st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
+        st.info("상세 기온분리의 분석 월을 '2026년 12월'로 선택하면 실적 비교가 표시됩니다.")
     else:
+        detail_label = (f"상세 기온분리: 실적~{last_actual}일, 평균기온 예보~{fc_end}일, "
+                        f"이후 Δ{d_front:+.1f}/{d_back:+.1f}℃")
+        st.session_state[DETAIL_APPLY_KEY] = {"mj": float(month_total), "label": detail_label}
+        st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
+        _render_boxes()
         render_plan_compare(applied=st.session_state[DETAIL_APPLY_KEY], key_suffix="_d")
+
     # ── 일별 그래프 ──
     colors = {"실적": "#6B7280", "예보": "#1A73E8", "Normal+Δ": "#9DC0EE"}
     fig = go.Figure()
