@@ -3725,8 +3725,8 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         if applied and str(applied.get("label", "")).startswith("상세") \
                 and abs(applied["mj"] - month_total) >= 0.5:
             st.session_state.pop("dec_apply_2026", None)
-            applied = None
-            st.warning("값이 바뀌어 12월 선택이 해제되었습니다. 다시 선택해주세요.")
+            st.toast("값이 바뀌어 12월 선택이 해제되었습니다. 상세 기온분리를 다시 적용해주세요.")
+            st.rerun()
         detail_label = f"상세 기온분리 (실적~{last_actual}일, 예보~{fc_end}일, 이후 Δ{d_front:+.1f}/{d_back:+.1f}℃)"
         on = bool(applied) and str(applied.get("label", "")).startswith("상세") \
             and abs(applied["mj"] - month_total) < 0.5
@@ -4463,9 +4463,6 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
     split_out = render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
                                           x_train, y_train)
 
-    # ── 상세 기온분리 (실적 + 예보 최저·최고 + Normal/Δ°C) ──
-    render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years)
-
     # ── 2026년 실적 비교 (12월 = 위에서 '적용'한 값) ──
     st.markdown("---")
     st.markdown("### 📊 2026년 실적 비교")
@@ -4477,6 +4474,10 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
                 "실적 비교가 표시됩니다.")
     else:
         render_plan_compare()
+    st.markdown("---")
+
+    # ── 상세 기온분리 (실적 + 예보 최저·최고 + Normal/Δ°C) ──
+    render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years)
     st.markdown("---")
 
     with st.expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
