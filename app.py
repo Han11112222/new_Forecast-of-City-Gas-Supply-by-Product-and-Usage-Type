@@ -5,6 +5,7 @@
 # ──────────────────────────────────────────────
 import re
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import requests
@@ -3494,6 +3495,150 @@ def load_daily_supply_series():
     return {pd.Timestamp(d): float(v) for d, v in zip(df["일자"], df["v"])}
 
 
+@st.cache_data(show_spinner=False, max_entries=20)
+def _read_forecast_image(data):
+    """주간예보 캡처(날짜 + 파란 최저 + 빨간 최고) → {(월, 일): (최저, 최고)}"""
+    import re
+    from io import BytesIO
+    import numpy as np
+    import pytesseract
+    from PIL import Image, ImageOps
+    from scipy import ndimage
+
+    img = Image.open(BytesIO(data)).convert("RGB")
+    s = min(4.0, max(1.0, 2058 / img.width))
+    img = img.resize((int(img.width * s), int(img.height * s)), Image.LANCZOS)
+    words = pytesseract.image_to_data(ImageOps.grayscale(img), config="--psm 11",
+                                      output_type=pytesseract.Output.DICT)
+    dates = []
+    for t, x, y, w, h in zip(words["text"], words["left"], words["top"], words["width"], words["height"]):
+        m = re.fullmatch(r"(1[0-2]|0?[1-9])[.,/](3[01]|[12]\d|0?[1-9])[.,]?", t.strip())
+        if m:
+            dates.append((int(m[1]), int(m[2]), x, y, w, h))
+
+    hsv = np.asarray(img.convert("HSV")).astype(int)
+    H, S, V = hsv[..., 0] * 360 / 255, hsv[..., 1], hsv[..., 2]
+    masks = {"blue": (H > 195) & (H < 250) & (S > 140) & (V > 120),
+             "red": ((H < 15) | (H > 345)) & (S > 160) & (V > 120)}
+
+    def rightmost_number(mask, x0, x1, y0, y1):
+        sub = mask[y0:y1, x0:x1]
+        lab, n = ndimage.label(sub)
+        boxes = sorted(((o[1].start, o[1].stop, o[0].start, o[0].stop)
+                        for o in ndimage.find_objects(lab)), key=lambda b: b[0])
+        groups = []
+        for bx in boxes:
+            if groups and bx[0] - max(p[1] for p in groups[-1]) < 24:
+                groups[-1].append(bx)
+            else:
+                groups.append([bx])
+        for g in reversed(groups):
+            tall = max(p[3] - p[2] for p in g)
+            if tall < 18:
+                continue
+            digits = [p for p in g if p[3] - p[2] > 0.75 * tall]
+            a, b = min(p[0] for p in digits), max(p[1] for p in digits)
+            c, d = min(p[2] for p in digits), max(p[3] for p in digits)
+            minus = any(p[1] <= a + 1 and p[3] - p[2] < 0.35 * tall and p[1] - p[0] > p[3] - p[2]
+                        and c + 0.25 * tall < (p[2] + p[3]) / 2 < d - 0.2 * tall for p in g)
+            crop = np.where(sub[c:d, a:b], 0, 255).astype("uint8")
+            pic = ImageOps.expand(Image.fromarray(crop), border=30, fill=255)
+            for psm in (7, 13, 10):
+                txt = pytesseract.image_to_string(
+                    pic, config=f"--psm {psm} -c tessedit_char_whitelist=0123456789").strip()
+                if re.fullmatch(r"\d{1,2}", txt):
+                    return (-int(txt) if minus else int(txt)), x0 + min(p[0] for p in g)
+        return None, None
+
+    out = {}
+    for mon, day, x, y, w, h in dates:
+        same_row = [d[2] for d in dates if abs(d[3] - y) < 2 * h and d[2] > x + w]
+        right = min(same_row) - w // 3 if same_row else img.width
+        y0, y1 = max(0, y - int(1.7 * h)), min(img.height, y + int(1.25 * h))
+        x0 = x + int((right - x) * 0.6)
+        hi, hi_x = rightmost_number(masks["red"], x0, right, y0, y1)
+        if hi is None:
+            continue
+        lo, _ = rightmost_number(masks["blue"], x0, hi_x - 2, y0, y1)
+        if lo is not None and -40 <= lo <= hi <= 50:
+            out[(mon, day)] = (lo, hi)
+    return out
+
+
+_PASTE_JS = """
+<script>
+const doc = window.parent.document;
+if (window.parent.__fcPaste) doc.removeEventListener('paste', window.parent.__fcPaste);
+window.parent.__fcPaste = (e) => {
+  const file = [...(e.clipboardData?.files || [])].find(f => f.type.startsWith('image/'));
+  const input = doc.querySelector('.st-key-tot_fc_img_box input[type=file]');
+  if (!file || !input) return;
+  const dt = new DataTransfer();
+  dt.items.add(new File([file], 'capture.png', {type: file.type}));
+  input.files = dt.files;
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+  e.preventDefault();
+};
+doc.addEventListener('paste', window.parent.__fcPaste);
+</script>
+"""
+
+
+def _apply_forecast_image(year, month, current, parsed):
+    store = st.session_state.setdefault("tot_fc_img_vals", {})
+    for d, v in current.items():          # 화면에서 이미 고친 값은 유지
+        store[(year, month, d)] = v
+    for d, v in parsed.items():           # 캡처에서 읽은 값으로 덮어쓰기
+        store[(year, month, d)] = v
+    st.session_state["tot_fc_img_ver"] = st.session_state.get("tot_fc_img_ver", 0) + 1
+    st.session_state["tot_fc_img_msg"] = f"✅ {len(parsed)}일치 최저·최고기온을 표에 입력했습니다."
+
+
+def _render_forecast_image_input(year, month, last_actual, current):
+    ver = st.session_state.get("tot_fc_img_ver", 0)
+    msg = st.session_state.pop("tot_fc_img_msg", None)
+    if msg:
+        st.success(msg)
+    with st.container(key="tot_fc_img_box"):
+        up = st.file_uploader(
+            "📷 주간예보 캡처로 자동 입력 — 캡처 후 이 화면에서 Ctrl+V, 또는 이미지를 끌어다 놓기",
+            type=["png", "jpg", "jpeg"], key=f"tot_fc_img_{ver}")
+    components.html(_PASTE_JS, height=0)
+    if up is None:
+        return
+    try:
+        with st.spinner("캡처에서 최저·최고기온을 읽는 중..."):
+            found = _read_forecast_image(up.getvalue())
+    except Exception as e:
+        if type(e).__name__ in ("ModuleNotFoundError", "TesseractNotFoundError"):
+            st.error("글자 인식 도구가 설치되지 않았습니다. 깃허브 저장소의 requirements.txt에 pytesseract, "
+                     "packages.txt에 tesseract-ocr 이 있는지 확인한 뒤 앱을 Reboot 해주세요.")
+        else:
+            st.error(f"이미지를 읽지 못했습니다: {e}")
+        return
+    n_days = pd.Timestamp(year=year, month=month, day=1).days_in_month
+    parsed = {d: v for (m, d), v in found.items() if m == month and last_actual < d <= n_days}
+    if not parsed:
+        if found:
+            st.warning(f"읽은 날짜 중 {month}월 {last_actual + 1}일 이후가 없습니다. 분석 월과 실적 마지막 일을 확인해 주세요.")
+        else:
+            st.warning("날짜와 최저·최고기온을 찾지 못했습니다. 날짜와 기온이 모두 보이게 주간예보 부분만 다시 캡처해 주세요.")
+        return
+    p1, p2 = st.columns([3, 2])
+    with p1:
+        st.image(up, use_container_width=True)
+    with p2:
+        st.markdown(f"**읽은 값 {len(parsed)}일** — 캡처와 맞는지 확인하세요")
+        days = sorted(parsed)
+        st.dataframe(pd.DataFrame({
+            "날짜": [f"{month}월 {d}일" for d in days],
+            "최저(℃)": [parsed[d][0] for d in days],
+            "최고(℃)": [parsed[d][1] for d in days],
+        }), hide_index=True, use_container_width=True, height=35 * (len(days) + 1) + 3)
+        st.button("⬇️ 아래 표에 적용", type="primary", key=f"tot_fc_img_apply_{ver}",
+                  on_click=_apply_forecast_image, args=(year, month, current, parsed))
+
+
 def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years):
     """[상세 기온분리] 한 달을 일 단위로 세 부분으로 나눠 월 총합을 계산.
     ① 실적이 있는 날 = 실제 공급량
@@ -3523,12 +3668,14 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
             "실적 마지막 일", min_value=0, max_value=n_days, value=auto_last, step=1,
             key=f"tot_detail_last_{year}_{month}",
             help="이 날짜까지는 실제 공급량을 사용합니다. 기본값은 시트에 실적이 있는 마지막 날입니다."))
-    default_fc_end = max([d for (y, m, d) in DETAIL_FCST_DEFAULT if (y, m) == (year, month)] + [last_actual])
+    fc_known = {**DETAIL_FCST_DEFAULT, **st.session_state.get("tot_fc_img_vals", {})}
+    fc_ver = st.session_state.get("tot_fc_img_ver", 0)
+    default_fc_end = max([d for (y, m, d) in fc_known if (y, m) == (year, month)] + [last_actual])
     with c3:
         fc_end = int(st.number_input(
             "예보(최저·최고) 마지막 일", min_value=last_actual, max_value=n_days,
             value=min(max(default_fc_end, last_actual), n_days), step=1,
-            key=f"tot_detail_fcend_{year}_{month}_{last_actual}",
+            key=f"tot_detail_fcend_{year}_{month}_{last_actual}_{fc_ver}",
             help="최저·최고기온을 입력하는 마지막 날짜입니다. 이 다음 날부터는 Normal 기온 + Δ°C로 계산합니다."))
 
     # ── 일별 모델 (학습 연도의 일별 기온↔공급량) ──
@@ -3597,19 +3744,20 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
     # ── ② 예보 입력표 (왼쪽) + 평균기온 예측 (오른쪽) ──
     fc_days = list(range(last_actual + 1, fc_end + 1))
     fc_lookup = {}
+    img_box = st.container()
     if fc_days:
         st.markdown("**🌡️ 기상청 최저·최고기온 입력 → 평균기온 예측** (값은 직접 수정 가능 · 비워 두면 Normal + Δ°C로 계산)")
         edit_df = pd.DataFrame({
             "날짜": [f"{month}월 {d}일" for d in fc_days],
-            "최저(℃)": [DETAIL_FCST_DEFAULT.get((year, month, d), (np.nan, np.nan))[0] for d in fc_days],
-            "최고(℃)": [DETAIL_FCST_DEFAULT.get((year, month, d), (np.nan, np.nan))[1] for d in fc_days],
+            "최저(℃)": [fc_known.get((year, month, d), (np.nan, np.nan))[0] for d in fc_days],
+            "최고(℃)": [fc_known.get((year, month, d), (np.nan, np.nan))[1] for d in fc_days],
         }).astype({"최저(℃)": float, "최고(℃)": float})
         tbl_h = 35 * (len(fc_days) + 1) + 3
         left, right = st.columns([3, 2])
         with left:
             edited = st.data_editor(
                 edit_df, hide_index=True, use_container_width=True, num_rows="fixed", height=tbl_h,
-                key=f"tot_detail_editor_{year}_{month}_{last_actual}_{fc_end}",
+                key=f"tot_detail_editor_{year}_{month}_{last_actual}_{fc_end}_{fc_ver}",
                 column_config={
                     "날짜": st.column_config.TextColumn(disabled=True),
                     "최저(℃)": st.column_config.NumberColumn(step=0.1, format="%.1f"),
@@ -3625,6 +3773,9 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                 "평균기온 예측(℃)": [("-" if pd.isna(t) else f"{t:.1f}") for t in pred_t],
                 "예측 공급량(MJ)": [("-" if pd.isna(v) else f"{v:,.0f}") for v in pred_s],
             }), hide_index=True, use_container_width=True, height=tbl_h)
+
+    with img_box:
+        _render_forecast_image_input(year, month, last_actual, dict(fc_lookup))
 
     # ── ③ 나머지 날짜: Normal 기온 + Δ°C (기온분리와 같은 입력 방식) ──
     rem_start = fc_end + 1
