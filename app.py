@@ -3453,360 +3453,6 @@ def render_temp_split_section(result, temps, temp_daily, temp_avg_years, lookup,
 
 
 # ══════════════════════════════════════════════
-# 상세 기온분리 (실적 + 기상청 최저·최고 예보 + Normal/Δ°C)
-# ══════════════════════════════════════════════
-# 기상청 주간예보(최저/최고) 기본 입력값 — 2026-12-07 기준. 화면에서 직접 수정할 수 있음.
-DETAIL_FCST_DEFAULT = {
-    (2026, 12, 7): (12, 15), (2026, 12, 8): (12, 15), (2026, 12, 9): (8, 8),
-    (2026, 12, 10): (7, 11), (2026, 12, 11): (6, 12), (2026, 12, 12): (3, 12),
-    (2026, 12, 13): (3, 10), (2026, 12, 14): (1, 7), (2026, 12, 15): (-4, 8),
-    (2026, 12, 16): (0, 9), (2026, 12, 17): (2, 10), (2026, 12, 18): (1, 10),
-    (2026, 12, 19): (0, 9), (2026, 12, 20): (-1, 8),
-}
-
-
-DETAIL_APPLY_KEY = "dec_apply_detail_2026"   # 상세 기온분리 전용 (기온분리의 dec_apply_2026과 별개)
-
-
-def _apply_detail_value(mj, label):
-    st.session_state[DETAIL_APPLY_KEY] = {"mj": float(mj), "label": label}
-
-
-@st.cache_data(ttl=600)
-def load_daily_supply_series():
-    """Sheet2 일별 공급량(MJ) 전체 → {날짜(Timestamp): MJ}. 비어 있는 날은 제외."""
-    try:
-        resp = requests.get(SHEET2_URL, timeout=30)
-        resp.raise_for_status()
-        raw = pd.read_csv(StringIO(resp.text))
-    except Exception:
-        return {}
-    raw.columns = [str(c).strip() for c in raw.columns]
-    date_col = next((c for c in raw.columns if c in ["일자", "날짜", "date", "Date"]), None)
-    mj_col = next((c for c in raw.columns if "공급량" in c and "MJ" in c.upper()), None)
-    if date_col is None or mj_col is None:
-        return {}
-    df = pd.DataFrame({
-        "일자": pd.to_datetime(raw[date_col], errors="coerce"),
-        "v": pd.to_numeric(raw[mj_col].astype(str).str.replace(",", ""), errors="coerce"),
-    }).dropna()
-    df = df[df["v"] > 0].drop_duplicates("일자", keep="last")
-    return {pd.Timestamp(d): float(v) for d, v in zip(df["일자"], df["v"])}
-
-
-def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years):
-    """[상세 기온분리] 한 달을 일 단위로 세 부분으로 나눠 월 총합을 계산.
-    ① 실적이 있는 날 = 실제 공급량
-    ② 최저·최고 예보가 있는 날 = 시트 이력으로 만든 환산식으로 평균기온 예측 → 일별 Poly-3
-    ③ 나머지 날 = 학습 기온 연도의 같은 날짜 평균기온(Normal) + 선택한 Δ°C → 일별 Poly-3"""
-    st.markdown('<div class="sub">🔬 상세 기온분리</div>', unsafe_allow_html=True)
-    st.caption("① 실적은 그대로 · ② 기상청 최저·최고 예보가 있는 날은 평균기온을 예측해 계산 · "
-               "③ 그 이후 날짜는 Normal 기온에 선택한 Δ°C를 더해 계산한 뒤 월 총합을 구합니다.")
-
-    if "공급량_MJ" not in temp_daily.columns:
-        st.warning("일별 공급량 열을 찾지 못해 상세 기온분리를 계산할 수 없습니다.")
-        return None
-
-    ym_list = list(dict.fromkeys((int(y), int(m)) for y, m in zip(result["연"], result["월"])))
-    dec_idx = ym_list.index((2026, 12)) if (2026, 12) in ym_list else 0
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        year, month = st.selectbox("분석 월", ym_list, index=dec_idx,
-                                   format_func=lambda v: f"{v[0]}년 {v[1]}월", key="tot_detail_ym")
-    n_days = pd.Timestamp(year=year, month=month, day=1).days_in_month
-
-    actual_map = {d: v for d, v in load_daily_supply_series().items()
-                  if d.year == year and d.month == month}
-    auto_last = min(max((d.day for d in actual_map), default=0), n_days)
-    with c2:
-        last_actual = int(st.number_input(
-            "실적 마지막 일", min_value=0, max_value=n_days, value=auto_last, step=1,
-            key=f"tot_detail_last_{year}_{month}",
-            help="이 날짜까지는 실제 공급량을 사용합니다. 기본값은 시트에 실적이 있는 마지막 날입니다."))
-    default_fc_end = max([d for (y, m, d) in DETAIL_FCST_DEFAULT if (y, m) == (year, month)] + [last_actual])
-    with c3:
-        fc_end = int(st.number_input(
-            "예보(최저·최고) 마지막 일", min_value=last_actual, max_value=n_days,
-            value=min(max(default_fc_end, last_actual), n_days), step=1,
-            key=f"tot_detail_fcend_{year}_{month}_{last_actual}",
-            help="최저·최고기온을 입력하는 마지막 날짜입니다. 이 다음 날부터는 Normal 기온 + Δ°C로 계산합니다."))
-
-    # ── 일별 모델 (학습 연도의 일별 기온↔공급량) ──
-    d_train = temp_daily[temp_daily["연"].isin(train_years)]
-    d_train = d_train[d_train["공급량_MJ"].notna() & (d_train["공급량_MJ"] > 0)]
-    if len(d_train) < 30:
-        st.warning("학습 연도의 일별 공급량 데이터가 부족해 상세 기온분리를 계산할 수 없습니다.")
-        return None
-    xd = d_train["평균기온"].values.astype(float)
-    yd = d_train["공급량_MJ"].values.astype(float)
-    _, r2_daily, _, _ = fit_poly3(xd, yd, xd)
-
-    def _predict(t):
-        y_pred, _, _, _ = fit_poly3(xd, yd, np.asarray(t, dtype=float))
-        return np.clip(y_pred, 0, None)
-
-    # ── 최저·최고 → 평균기온 환산식: 시트의 일별 (최저, 최고, 평균기온) 이력으로 학습 ──
-    # 분석 월 전후 1개월(예: 12월이면 11~1월) 날짜만 사용해 계절 특성을 반영
-    near = {((month - 2) % 12) + 1, month, (month % 12) + 1}
-    hist = pd.DataFrame()
-    if {"최저", "최고"}.issubset(temp_daily.columns):
-        hist = temp_daily[temp_daily["월"].isin(near)][["최저", "최고", "평균기온"]].dropna()
-        hist = hist[hist["최저"] <= hist["최고"]]
-    fit_ok = len(hist) >= 60
-    w = None
-    if fit_ok:
-        # 평균기온 = 최저 + w × (최고 − 최저): 최저=최고인 날은 평균도 그 값이 되고, 평균은 항상 최저~최고 사이
-        _dx = (hist["최고"] - hist["최저"]).values
-        _dy = (hist["평균기온"] - hist["최저"]).values
-        w = float(np.clip(np.sum(_dx * _dy) / np.sum(_dx ** 2), 0.0, 1.0)) if np.sum(_dx ** 2) > 0 else 0.5
-        _pred = hist["최저"].values + w * _dx
-        mae_fit = float(np.mean(np.abs(_pred - hist["평균기온"].values)))
-        mae_simple = float(np.mean(np.abs((hist["최저"] + hist["최고"]).values / 2 - hist["평균기온"].values)))
-        r2_fit = float(r2_score(hist["평균기온"].values, _pred))
-    methods = ["시트 이력 분석 (최저·최고 → 평균기온)", "단순평균 ((최저+최고)÷2)"] if fit_ok \
-        else ["단순평균 ((최저+최고)÷2)"]
-    method = st.radio("예보일 평균기온 계산 방식", methods, horizontal=True, key="tot_detail_method")
-    use_fit = fit_ok and method.startswith("시트")
-
-    def _avg_temp(lo, hi):
-        if use_fit:
-            return float(lo + w * (hi - lo))
-        return (lo + hi) / 2
-
-    if fit_ok:
-        st.caption(
-            f"📐 시트의 일별 기온 {len(hist):,}일({', '.join(str(m) for m in sorted(near))}월)을 분석한 환산식: "
-            f"평균기온 = 최저 + {w:.3f} × (최고 − 최저) · 최저와 최고가 같으면 그 값 그대로 "
-            f"(R²={r2_fit:.3f}, 평균오차 {mae_fit:.2f}℃ · 단순평균 평균오차 {mae_simple:.2f}℃)")
-    else:
-        st.caption("시트에서 일별 최저·최고기온 이력을 충분히 읽지 못해 단순평균으로 계산합니다.")
-
-    # ── 일별 Normal 기온: 학습 기온 연도의 같은 날짜 평균 (월이 덜 끝난 해는 직전연도로 대체) ──
-    used_years = []
-    for y in sorted(temp_avg_years):
-        use_y = y if (y, month) in lookup else (y - 1 if (y - 1, month) in lookup else None)
-        if use_y is not None:
-            used_years.append(use_y)
-    ref = temp_daily[(temp_daily["연"].isin(used_years)) & (temp_daily["월"] == month)]
-    normal_by_day = ref.groupby("일")["평균기온"].mean().to_dict()
-    month_fallback = float(ref["평균기온"].mean()) if not ref.empty else np.nan
-    if np.isnan(month_fallback):
-        st.warning("선택한 월의 일별 기온이 부족해 상세 기온분리를 계산할 수 없습니다.")
-        return None
-
-    # ── ② 예보 입력표 (왼쪽) + 평균기온 예측 (오른쪽) ──
-    fc_days = list(range(last_actual + 1, fc_end + 1))
-    fc_lookup = {}
-    if fc_days:
-        st.markdown("**🌡️ 기상청 최저·최고기온 입력 → 평균기온 예측** (값은 직접 수정 가능 · 비워 두면 Normal + Δ°C로 계산)")
-        edit_df = pd.DataFrame({
-            "날짜": [f"{month}월 {d}일" for d in fc_days],
-            "최저(℃)": [DETAIL_FCST_DEFAULT.get((year, month, d), (np.nan, np.nan))[0] for d in fc_days],
-            "최고(℃)": [DETAIL_FCST_DEFAULT.get((year, month, d), (np.nan, np.nan))[1] for d in fc_days],
-        }).astype({"최저(℃)": float, "최고(℃)": float})
-        tbl_h = 35 * (len(fc_days) + 1) + 3
-        left, right = st.columns([3, 2])
-        with left:
-            edited = st.data_editor(
-                edit_df, hide_index=True, use_container_width=True, num_rows="fixed", height=tbl_h,
-                key=f"tot_detail_editor_{year}_{month}_{last_actual}_{fc_end}",
-                column_config={
-                    "날짜": st.column_config.TextColumn(disabled=True),
-                    "최저(℃)": st.column_config.NumberColumn(step=0.1, format="%.1f"),
-                    "최고(℃)": st.column_config.NumberColumn(step=0.1, format="%.1f"),
-                })
-        for i, d in enumerate(fc_days):
-            fc_lookup[d] = (edited.iloc[i]["최저(℃)"], edited.iloc[i]["최고(℃)"])
-        pred_t = [(_avg_temp(float(lo), float(hi)) if pd.notna(lo) and pd.notna(hi) else np.nan)
-                  for lo, hi in (fc_lookup[d] for d in fc_days)]
-        pred_s = [(float(_predict([t])[0]) if pd.notna(t) else np.nan) for t in pred_t]
-        with right:
-            st.dataframe(pd.DataFrame({
-                "평균기온 예측(℃)": [("-" if pd.isna(t) else f"{t:.1f}") for t in pred_t],
-                "예측 공급량(MJ)": [("-" if pd.isna(v) else f"{v:,.0f}") for v in pred_s],
-            }), hide_index=True, use_container_width=True, height=tbl_h)
-
-    # ── ③ 나머지 날짜: Normal 기온 + Δ°C (기온분리와 같은 입력 방식) ──
-    rem_start = fc_end + 1
-    split_day, d_front, d_back = n_days, 0.0, 0.0
-    if rem_start <= n_days:
-        st.markdown(f'<div class="sub">🌡️ {month}월 {rem_start}~{n_days}일 — Normal 기온에 더할 Δ°C</div>',
-                    unsafe_allow_html=True)
-        k = f"{year}_{month}_{rem_start}"
-        r1, r2, r3, r4 = st.columns(4)
-        with r1:
-            st.text_input("분석 구간", value=f"{year}년 {month}월 {rem_start}~{n_days}일", disabled=True,
-                          key=f"tot_detail_range_{k}")
-        with r2:
-            split_day = int(st.number_input("앞 구간 마지막 일", min_value=rem_start, max_value=n_days,
-                                            value=min(max(25, rem_start), n_days), step=1,
-                                            key=f"tot_detail_split_{k}"))
-        with r3:
-            d_front = st.number_input(f"{rem_start}~{split_day}일 Δ°C", value=1.0, step=0.1, format="%.1f",
-                                      key=f"tot_detail_d1_{k}")
-        with r4:
-            back_exists = split_day < n_days
-            d_back = st.number_input(f"{split_day + 1}~{n_days}일 Δ°C" if back_exists else "뒤 구간 없음",
-                                     value=1.0, step=0.1, format="%.1f", disabled=not back_exists,
-                                     key=f"tot_detail_d2_{k}")
-    else:
-        st.info("예보 마지막 일이 말일이라 Normal + Δ°C로 계산할 날짜가 없습니다.")
-
-    # ── 일별 계산 ──
-    rows = []
-    for d in range(1, n_days + 1):
-        date = pd.Timestamp(year=year, month=month, day=d)
-        t_min = t_max = normal_t = np.nan
-        dlt = 0.0
-        if d <= last_actual and date in actual_map:
-            _ta = temp_daily[(temp_daily["연"] == year) & (temp_daily["월"] == month) & (temp_daily["일"] == d)]["평균기온"]
-            kind, temp, supply = "실적", (float(_ta.iloc[0]) if len(_ta) and pd.notna(_ta.iloc[0]) else np.nan), actual_map[date]
-        else:
-            lo, hi = fc_lookup.get(d, (np.nan, np.nan))
-            if pd.notna(lo) and pd.notna(hi):
-                kind, temp = "예보", _avg_temp(float(lo), float(hi))
-                t_min, t_max = float(lo), float(hi)
-            else:
-                dlt = float(d_front if d <= split_day else d_back)
-                normal_t = float(normal_by_day.get(d, month_fallback))
-                kind, temp = "Normal+Δ", normal_t + dlt
-            supply = float(_predict([temp])[0])
-        rows.append({"일": d, "구분": kind, "최저": t_min, "최고": t_max, "기온": temp,
-                     "Normal기온": normal_t, "Δ": dlt, "공급량": supply,
-                     "Normal참고": float(normal_by_day.get(d, month_fallback))})
-    daily = pd.DataFrame(rows)
-
-    def _rng(kind):
-        ds = daily.loc[daily["구분"] == kind, "일"]
-        return "" if ds.empty else f"{month}/{int(ds.min())}~{month}/{int(ds.max())}"
-
-    sums = {k: float(daily.loc[daily["구분"] == k, "공급량"].sum()) for k in ["실적", "예보", "Normal+Δ"]}
-    cnts = {k: int((daily["구분"] == k).sum()) for k in sums}
-    month_total = float(daily["공급량"].sum())
-    row_i = next((i for i, (y, m) in enumerate(zip(result["연"], result["월"]))
-                  if int(y) == year and int(m) == month), None)
-    month_normal = float(result["Normal"].iloc[row_i]) if row_i is not None else None
-
-    # ── 12월 전체 박스: 실적 / 평균기온 예상 / 앞 구간 / 뒤 구간 / 합계 ──
-    def _box(col, title, value, sub, bg, border):
-        col.markdown(
-            f'<div style="background:{bg}; border-radius:8px; padding:12px 10px; text-align:center; '
-            f'border:2px solid {border};"><div style="font-size:0.85rem; font-weight:600;">{title}</div>'
-            f'<div style="font-size:1.35rem; font-weight:700; color:#1f2937;">{value:,.0f}</div>'
-            f'<div style="font-size:0.75rem; margin-top:4px;">{sub}&nbsp;</div></div>', unsafe_allow_html=True)
-
-    rem_all = daily[daily["구분"] == "Normal+Δ"]
-    boxes = []
-    if cnts["실적"]:
-        boxes.append(("실제 실적", sums["실적"], f"{_rng('실적')} · {cnts['실적']}일", "#F3F4F6", "#9AA3AF"))
-    if cnts["예보"]:
-        boxes.append(("평균기온 예상 공급량", sums["예보"], f"{_rng('예보')} · {cnts['예보']}일",
-                      "#E8F1FD", "#1A73E8"))
-    for grp, dlt, bg, bd in ((rem_all[rem_all["일"] <= split_day], d_front, "#F5F8FC", "#9DC0EE"),
-                             (rem_all[rem_all["일"] > split_day], d_back, "#F9FAFB", "#C5CCD6")):
-        if not grp.empty:
-            boxes.append((f"{month}월 {int(grp['일'].min())}~{int(grp['일'].max())}일 공급량",
-                          float(grp["공급량"].sum()), f"Δ{dlt:+.1f}℃ · {len(grp)}일", bg, bd))
-    diff_total = None
-    sub_total = ""
-    if month_normal and month_normal > 0:
-        diff_total = month_total - month_normal
-        sub_total = f"Normal 대비 {diff_total:+,.0f} ({(month_total / month_normal - 1) * 100:+.1f}%)"
-
-    def _render_boxes():
-        st.markdown(f"**📊 {year}년 {month}월 상세 기온분리 — 총 공급량 (MJ)**")
-        circled = ["①", "②", "③", "④", "⑤"]
-        cols = st.columns(len(boxes) + 1)
-        for i, (title, val, sub, bg, bd) in enumerate(boxes):
-            _box(cols[i], f"{circled[i]} {title}", val, sub, bg, bd)
-        _box(cols[-1], f"{month}월 합계", month_total, sub_total, "#EAF6EE", "#2E9E5B")
-        st.write("")
-
-    _render_boxes()
-
-    # ── 구간표: 월 전체 (실제 실적 / 평균기온 예상 / Normal+Δ 구간 / 합계) ──
-    def _seg(label, grp, delta_txt):
-        tt = grp["기온"].dropna()
-        return {"구간": label, "일수": f"{len(grp)}", "Normal 기온": f"{grp['Normal참고'].mean():.1f}",
-                "Δ°C": delta_txt, "적용 기온": ("-" if tt.empty else f"{tt.mean():.1f}"),
-                "공급량(MJ)": float(grp["공급량"].sum())}
-
-    seg_rows = []
-    g = daily[daily["구분"] == "실적"]
-    if not g.empty:
-        seg_rows.append(_seg(f"① 실제 실적 {month}월 {int(g['일'].min())}~{int(g['일'].max())}일", g, "-"))
-    g = daily[daily["구분"] == "예보"]
-    if not g.empty:
-        seg_rows.append(_seg(f"② 평균기온 예상 {month}월 {int(g['일'].min())}~{int(g['일'].max())}일", g, "-"))
-    n_i = 3
-    for grp, dlt in ((rem_all[rem_all["일"] <= split_day], d_front), (rem_all[rem_all["일"] > split_day], d_back)):
-        if not grp.empty:
-            seg_rows.append(_seg(f"{['①','②','③','④','⑤'][n_i - 1]} {month}월 {int(grp['일'].min())}~{int(grp['일'].max())}일",
-                                 grp, f"{dlt:+.1f}"))
-            n_i += 1
-    seg_rows.append(_seg(f"{month}월 합계", daily, "-"))
-    render_centered_table(pd.DataFrame(seg_rows), int_cols=["공급량(MJ)"], extra_class="gray-head")
-
-    if row_i is not None and diff_total is not None:
-        year_normal = float(result[result["연"] == year]["Normal"].sum())
-        n_months = int((result["연"] == year).sum())
-        period = "연간" if n_months == 12 else "예측기간"
-        st.info(f"{month}월에만 상세 기온분리를 적용하면 {year}년 {period} 합계는 "
-                f"{year_normal:,.0f} → {year_normal + diff_total:,.0f} MJ ({diff_total:+,.0f} MJ) 입니다. "
-                f"(다른 달은 Normal)")
-
-    # ── 2026년 실적 비교 (상세 기온분리 12월 합계를 ③ 실적 추정 등 12월 예상실적으로 자동 사용) ──
-    st.markdown("---")
-    if not (year == CMP_YEAR and month == 12):
-        st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
-        st.info("상세 기온분리의 분석 월을 '2026년 12월'로 선택하면 실적 비교가 표시됩니다.")
-    else:
-        detail_label = (f"상세 기온분리: 실적 1–{last_actual}일, 평균기온 예보 {last_actual + 1}–{fc_end}일, "
-                        f"이후 Δ{d_front:+.1f}/{d_back:+.1f}℃")
-        st.session_state[DETAIL_APPLY_KEY] = {"mj": float(month_total), "label": detail_label}
-        st.markdown("### 📊 2026년 실적 비교 (상세 기온분리)")
-        render_plan_compare(applied=st.session_state[DETAIL_APPLY_KEY], key_suffix="_d")
-
-    # ── 일별 그래프 ──
-    colors = {"실적": "#6B7280", "예보": "#1A73E8", "Normal+Δ": "#9DC0EE"}
-    fig = go.Figure()
-    for kind, color in colors.items():
-        sub = daily[daily["구분"] == kind]
-        if sub.empty:
-            continue
-        fig.add_trace(go.Bar(
-            x=sub["일"], y=sub["공급량"], name=("Normal+Δ" if kind == "Normal+Δ" else kind),
-            marker_color=color, customdata=np.round(sub["기온"].values.astype(float), 1),
-            hovertemplate="%{x}일 %{y:,.0f} MJ<br>기온 %{customdata}℃<extra></extra>"))
-    fig.update_layout(**CHART_LAYOUT)
-    fig.update_layout(
-        title=f"{year}년 {month}월 일별 공급량 (실적 + 예측)", xaxis_title="일", yaxis_title="공급량 (MJ)",
-        xaxis=dict(dtick=1), barmode="stack", height=380, margin=dict(t=50, b=70, l=60, r=30))
-    st.plotly_chart(fig, use_container_width=True, config=dict(displaylogo=False))
-
-    with st.expander("🗂️ 일별 상세 (실적·예보·Normal 구분)", expanded=False):
-        show = pd.DataFrame({
-            "날짜": [f"{month}월 {int(d)}일" for d in daily["일"]],
-            "구분": daily["구분"],
-            "최저(℃)": ["" if pd.isna(v) else f"{v:.1f}" for v in daily["최저"]],
-            "최고(℃)": ["" if pd.isna(v) else f"{v:.1f}" for v in daily["최고"]],
-            "평균기온(℃)": ["" if pd.isna(v) else f"{v:.1f}" for v in daily["기온"]],
-            "공급량(MJ)": daily["공급량"],
-        })
-        total_row = {"날짜": "합계", "구분": "", "최저(℃)": "", "최고(℃)": "", "평균기온(℃)": "",
-                     "공급량(MJ)": month_total}
-        show = pd.concat([show, pd.DataFrame([total_row])], ignore_index=True)
-        render_centered_table(show, int_cols=["공급량(MJ)"], extra_class="gray-head")
-
-    st.caption(f"※ 일별 3차식은 {fmt_years_corr(train_years)}의 일별 기온↔공급량으로 학습(R²={r2_daily:.3f})했고, "
-               f"예보일 평균기온은 {'시트 이력으로 학습한 최저·최고 환산식' if use_fit else '(최저+최고)÷2 단순평균'}으로 계산했습니다. "
-               f"Normal 기온은 {', '.join(str(y) for y in used_years)}년 {month}월 같은 날짜의 평균입니다. "
-               "위 월 단위 모형(Normal·기온분리)과는 계산 방식이 달라 값이 다를 수 있습니다.")
-
-    return daily
-
-
-# ══════════════════════════════════════════════
 # 2026년 실적 비교 (계획 3종 대비 실적)
 # ══════════════════════════════════════════════
 CMP_YEAR = 2026
@@ -4025,21 +3671,19 @@ def _apply_dec_value(mj, label):
     st.session_state["dec_apply_2026"] = {"mj": float(mj), "label": label}
 
 
-def render_plan_compare(applied=None, key_suffix=""):
+def render_plan_compare():
     """2026년 계획 3종 대비 실적 비교 (선택한 월까지 누적).
-    1~11월 = 실적, 12월 = 기온분리 표에서 '적용'한 예상값
-    (applied/key_suffix: 상세 기온분리처럼 별도 영역에서 따로 호출할 때 사용)"""
-    if applied is None:
-        applied = st.session_state.get("dec_apply_2026")
+    1~11월 = 실적, 12월 = 기온분리 표에서 '적용'한 예상값"""
+    applied = st.session_state.get("dec_apply_2026")
 
     c1, c2, c3 = st.columns([1.2, 1, 1])
     with c1:
         end_m = st.selectbox("기준 월", list(range(1, 13)), index=11,
-                             format_func=lambda m: f"{m}월", key=f"cmp_end_month{key_suffix}")
+                             format_func=lambda m: f"{m}월", key="cmp_end_month")
     with c2:
-        mode = st.radio("집계 기준", ["당월", "누적"], index=1, horizontal=True, key=f"cmp_mode{key_suffix}")
+        mode = st.radio("집계 기준", ["당월", "누적"], index=1, horizontal=True, key="cmp_mode")
     with c3:
-        unit = st.radio("표시 단위", ["GJ", "천m³"], index=0, horizontal=True, key=f"cmp_unit{key_suffix}")
+        unit = st.radio("표시 단위", ["GJ", "천m³"], index=0, horizontal=True, key="cmp_unit")
     # 원자료 MJ → GJ 또는 천m³
     div = 1000.0 if unit == "GJ" else CMP_HEATING_VALUE * 1000.0
     single = mode == "당월"
@@ -4049,8 +3693,7 @@ def render_plan_compare(applied=None, key_suffix=""):
     else:
         period = "연간" if end_m == 12 else f"1–{end_m}월 누적"
     show_dec_cols = end_m == 12 and not single
-    st.caption("실적 = 일별 공급량 스프레드시트의 월 합계 · 12월 = "
-               + ("상세 기온분리" if key_suffix else "기온분리") + " 표에서 선택한 예상값"
+    st.caption("실적 = 일별 공급량 스프레드시트의 월 합계 · 12월 = 기온분리 표에서 선택한 예상값"
                + (f" · 천m³ = MJ ÷ {CMP_HEATING_VALUE} ÷ 1,000" if unit != "GJ" else ""))
 
     with st.expander("📎 계획값 출처 / 엑셀로 바꾸기"):
@@ -4058,7 +3701,7 @@ def render_plan_compare(applied=None, key_suffix=""):
                     "2026년 제출·마케팅팀 블록\n"
                     "- ③ : 같은 시트의 '2026년 추정실적' 섹션 (값이 없는 달은 [new ver] 월별 실적)")
         up = st.file_uploader("①② 를 '공급량(계획_실적).xlsx' 값으로 바꾸려면 업로드", type=["xlsx"],
-                              key=f"cmp_xlsx{key_suffix}")
+                              key="cmp_xlsx")
 
     plans, plan_err = load_gsheet_plan_2026()
     plan_source = "구글시트"
@@ -4090,28 +3733,6 @@ def render_plan_compare(applied=None, key_suffix=""):
           if est_total.get(m, new_ver.get(m)) is not None}
     series = {CMP_PLAN1: plans.get("V1", {}), CMP_PLAN2: plans.get("V2", {}), CMP_PLAN3: p3}
 
-    with st.expander("🔎 ③ 실적 추정 '계획' 월별 출처 대조 (① 사업계획 제출과 비교)"):
-        _src = []
-        for m in range(1, 13):
-            if m in est_total:
-                _s3 = "추정실적 섹션"
-            elif m in new_ver:
-                _s3 = "[new ver] 월별 실적 (추정실적 섹션에 값 없음)"
-            else:
-                _s3 = "-"
-            v1, v3 = series[CMP_PLAN1].get(m), p3.get(m)
-            _src.append({"월": f"{m}월",
-                         "① 사업계획 제출": f"{v1 / div:,.0f}" if v1 is not None else "-",
-                         "③ 계획": f"{v3 / div:,.0f}" if v3 is not None else "-",
-                         "③−①": f"{(v3 - v1) / div:+,.0f}" if (v1 is not None and v3 is not None) else "-",
-                         "③ 출처": _s3})
-        _t1 = sum(series[CMP_PLAN1].values()); _t3 = sum(p3.values())
-        _src.append({"월": "합계", "① 사업계획 제출": f"{_t1 / div:,.0f}", "③ 계획": f"{_t3 / div:,.0f}",
-                     "③−①": f"{(_t3 - _t1) / div:+,.0f}", "③ 출처": ""})
-        render_centered_table(pd.DataFrame(_src), extra_class="gray-head")
-        st.caption("③ 계획 = 상품별공급량계획 시트의 '2026년 추정실적' 섹션(상품 합계). ① = '2026년 제출' 사업계획 블록. "
-                   "두 값은 시트의 서로 다른 구역이라 같은 숫자가 아닙니다.")
-
     # ── 실적: 1~11월 = 일별 공급량 합계 (일자가 덜 찬 달만 대체) ──
     actual, kind = {}, {}
     for m in range(1, 12):
@@ -4133,7 +3754,7 @@ def render_plan_compare(applied=None, key_suffix=""):
 
     # ── 실적 데이터 확인 (시트 합계와 대조용) ──
     with st.expander("🔍 실적 데이터 확인 (스프레드시트 합계와 대조)"):
-        if st.button("🔄 시트 다시 불러오기", key=f"cmp_reload{key_suffix}"):
+        if st.button("🔄 시트 다시 불러오기", key="cmp_reload"):
             for loader in (load_daily_supply_2026, load_new_ver_actual_2026,
                            load_gsheet_plan_2026, load_plan_actual_est_2026):
                 loader.clear()
@@ -4230,7 +3851,7 @@ def render_plan_compare(applied=None, key_suffix=""):
         fig.update_layout(
             height=340, showlegend=False, hovermode="closest", margin=dict(t=30, b=40, l=20, r=20))
         fig.update_yaxes(range=[0, top * 1.15 if top else 1], showticklabels=False, showgrid=False)
-        col.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_total_{name}{key_suffix}")
+        col.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_total_{name}")
 
     if not single:
         # ── 그래프 2: 계획별 월별 비교 ──
@@ -4255,7 +3876,7 @@ def render_plan_compare(applied=None, key_suffix=""):
                 margin=dict(t=70, b=40, l=70, r=20),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
             fig.update_yaxes(range=[0, m_top * 1.15 if m_top else 1], tickformat=",")
-            st.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_month_{name}{key_suffix}")
+            st.plotly_chart(fig, use_container_width=True, config=cfg, key=f"cmp_fig_month_{name}")
 
         # ── 월별 표 ──
         st.markdown(f"**월별 계획대비 {act_name} ({unit})**")
@@ -4288,7 +3909,7 @@ def render_plan_compare(applied=None, key_suffix=""):
     st.download_button("⬇️ 2026년 실적 비교 엑셀 다운로드", data=buf.getvalue(),
         file_name=f"2026년_실적비교_{end_m}월{mode}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"cmp_dl{key_suffix}")
+        key="cmp_dl")
 
 
 def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
@@ -4523,10 +4144,6 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
                 "실적 비교가 표시됩니다.")
     else:
         render_plan_compare()
-    st.markdown("---")
-
-    # ── 상세 기온분리 (실적 + 예보 최저·최고 + Normal/Δ°C) ──
-    render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years)
     st.markdown("---")
 
     with st.expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
