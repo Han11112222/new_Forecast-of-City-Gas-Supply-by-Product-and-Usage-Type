@@ -4433,13 +4433,15 @@ def _sub_expander(label, expanded=False):
 
 
 def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
-    """맨 위 = 2026년 실적 비교(2종), 그 아래 '🧮 총 공급량 예측' 접기 안에 기존 내용 전체"""
+    """화면 순서: ① 🔬 상세 기온분리(+실적 비교) → ② 2026년 실적 비교(기온분리) → ③ '🧮 총 공급량 예측' 접기(기본 접힘)"""
+    detail_slot = st.container()
     cmp_slot = st.container()
-    with st.expander("🧮 총 공급량 예측 (펼쳐서 학습 연도·시나리오·기온분리·상세 기온분리 설정)", expanded=False):
-        _render_total_supply_body(supply_df, temp_daily, years_all, forecast_temp_df, cmp_slot)
+    main_exp = st.expander("🧮 총 공급량 예측", expanded=False)
+    with main_exp:
+        _render_total_supply_body(supply_df, temp_daily, years_all, forecast_temp_df, cmp_slot, detail_slot)
 
 
-def _render_total_supply_body(supply_df, temp_daily, years_all, forecast_temp_df, cmp_slot):
+def _render_total_supply_body(supply_df, temp_daily, years_all, forecast_temp_df, cmp_slot, detail_slot):
     st.markdown("### 🧮 총 공급량 예측 (Poly-3)")
     st.markdown("""
     <div class="info-box">
@@ -4675,7 +4677,8 @@ def _render_total_supply_body(supply_df, temp_daily, years_all, forecast_temp_df
     st.markdown("---")
 
     # ── 상세 기온분리 (실적 + 예보 최저·최고 + Normal/Δ°C) ──
-    render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years, cmp_slot=cmp_slot)
+    with detail_slot:
+        render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years)
     st.markdown("---")
 
     with _sub_expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
