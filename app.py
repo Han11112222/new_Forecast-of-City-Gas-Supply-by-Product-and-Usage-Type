@@ -3907,15 +3907,15 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
                 f"(다른 달은 Normal)")
 
     # ── 2026년 실적 비교 (상세 기온분리 12월 합계를 ③ 실적 추정 등 12월 예상실적으로 자동 사용) ──
-    st.markdown("---")
+    _compact_hr()
     if not (year == CMP_YEAR and month == 12):
-        st.markdown("### 📊 2026년 실적 비교 _ 상세 기온분리")
+        _compact_title("📊 2026년 실적 비교 _ 상세 기온분리")
         st.info("상세 기온분리의 분석 월을 '2026년 12월'로 선택하면 실적 비교가 표시됩니다.")
     else:
         detail_label = (f"상세 기온분리: 실적 1–{last_actual}일, 평균기온 예보 {last_actual + 1}–{fc_end}일, "
                         f"이후 Δ{d_front:+.1f}/{d_back:+.1f}℃")
         st.session_state[DETAIL_APPLY_KEY] = {"mj": float(month_total), "label": detail_label}
-        st.markdown("### 📊 2026년 실적 비교 _ 상세 기온분리")
+        _compact_title("📊 2026년 실적 비교 _ 상세 기온분리")
         render_plan_compare(applied=st.session_state[DETAIL_APPLY_KEY], key_suffix="_d")
 
     # ── 일별 그래프 ──
@@ -4420,6 +4420,17 @@ def render_plan_compare(applied=None, key_suffix=""):
         key=f"cmp_dl{key_suffix}")
 
 
+def _compact_hr():
+    """위아래 여백을 줄인 구분선"""
+    st.markdown('<hr style="margin:0.3rem 0 0.3rem 0; border:none; border-top:1px solid #E5E7EB;">',
+                unsafe_allow_html=True)
+
+
+def _compact_title(text):
+    """여백을 줄인 소제목 (### 와 같은 크기)"""
+    st.markdown(f'<h3 style="margin:0.2rem 0 0.4rem 0; padding:0;">{text}</h3>', unsafe_allow_html=True)
+
+
 def _sub_expander(label, expanded=False):
     """접기 안에서 쓰는 하위 접기. 중첩 expander를 지원하지 않는 Streamlit 버전이면 테두리 박스로 대체."""
     try:
@@ -4654,8 +4665,8 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
                                               x_train, y_train)
 
     # ── 2026년 실적 비교 (12월 = 위에서 '적용'한 값) ──
-    st.markdown("---")
-    st.markdown("### 📊 2026년 실적 비교")
+    _compact_hr()
+    _compact_title("📊 2026년 전체 실적 비교")
     split_ym = st.session_state.get("tot_split_ym")
     if split_out is None or not split_ym or tuple(split_ym) != (CMP_YEAR, 12):
         st.info("위 '🧮 총 공급량 예측 (Poly-3)'를 펼쳐 예측 기간에 2026년 12월을 포함하고, 기온분리의 분석 월을 "
@@ -4665,11 +4676,11 @@ def render_total_supply_tab(supply_df, temp_daily, years_all, forecast_temp_df):
                 "선택하면 실적 비교가 표시됩니다.")
     else:
         render_plan_compare()
-    st.markdown("---")
+    _compact_hr()
 
     # ── 상세 기온분리 (실적 + 예보 최저·최고 + Normal/Δ°C) ──
     render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train_years)
-    st.markdown("---")
+    _compact_hr()
 
     with st.expander("🔎 총 공급량 — 기온↔공급량 산점도 (학습 데이터)"):
         st.plotly_chart(_make_scatter_chart(x_train, y_train, "총 공급량 — 기온 vs 공급량",
