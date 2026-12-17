@@ -3594,15 +3594,20 @@ def _apply_forecast_image(year, month, current, parsed):
     st.session_state["tot_fc_img_msg"] = f"✅ {len(parsed)}일치 최저·최고기온을 표에 입력했습니다."
 
 
-KMA_MID_URL = "https://apis.data.go.kr/1360000/MidFcstInfoService/getMidTa"
-KMA_SHORT_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst"
+# 공공데이터포털(serviceKey) / 기상청 API허브(authKey) — 같은 응답 형식, 주소와 인증키 이름만 다름
+KMA_URLS = {
+    "hub": ("https://apihub.kma.go.kr/api/typ02/openApi/MidFcstInfoService/getMidTa",
+            "https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getVilageFcst", "authKey"),
+    "data": ("https://apis.data.go.kr/1360000/MidFcstInfoService/getMidTa",
+             "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst", "serviceKey"),
+}
 KMA_DEFAULT_REG = "11H10701"     # 중기기온 예보구역 코드 (대구) — 화면에서 수정 가능
 KMA_DEFAULT_NX, KMA_DEFAULT_NY = 89, 90   # 단기예보 격자 (대구 중구) — 화면에서 수정 가능
 
 
 def _kma_secret_key():
     try:
-        return str(st.secrets.get("KMA_SERVICE_KEY", "") or "").strip()
+        return str(st.secrets.get("KMA_KEY", "") or st.secrets.get("KMA_SERVICE_KEY", "") or "").strip()
     except Exception:
         return ""
 
@@ -3625,11 +3630,12 @@ def _kma_items(resp):
     return items if isinstance(items, list) else [items]
 
 
-def _kma_fetch_forecast(key, reg_id, nx, ny, now=None):
+def _kma_fetch_forecast(key, reg_id, nx, ny, now=None, source="hub"):
     """기상청 단기예보(오늘~3일 뒤) + 중기기온예보(3~10일 뒤)에서 일별 최저·최고기온을 가져옴.
     반환: ({Timestamp(날짜): (최저, 최고)}, 안내문구)"""
     from urllib.parse import unquote
     key = unquote(key)
+    mid_url, short_url, key_name = KMA_URLS.get(source, KMA_URLS["hub"])
     now = now or pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
     today = now.normalize()
     out, notes = {}, []
@@ -3641,7 +3647,7 @@ def _kma_fetch_forecast(key, reg_id, nx, ny, now=None):
     mid, mid_err = {}, None
     for tm in tms:
         try:
-            r = requests.get(KMA_MID_URL, params={"serviceKey": key, "pageNo": 1, "numOfRows": 10,
+            r = requests.get(mid_url, params={key_name: key, "pageNo": 1, "numOfRows": 10,
                                                   "dataType": "JSON", "regId": reg_id,
                                                   "tmFc": tm.strftime("%Y%m%d%H%M")}, timeout=20)
             r.raise_for_status()
@@ -3662,7 +3668,7 @@ def _kma_fetch_forecast(key, reg_id, nx, ny, now=None):
     # ② 단기예보: 오늘~3일 뒤 (TMN·TMX) — 중기보다 우선
     try:
         bd, bt = (today, "0200") if now.hour >= 3 else (today - pd.Timedelta(days=1), "2300")
-        r = requests.get(KMA_SHORT_URL, params={"serviceKey": key, "pageNo": 1, "numOfRows": 1500,
+        r = requests.get(short_url, params={key_name: key, "pageNo": 1, "numOfRows": 1500,
                                                 "dataType": "JSON", "base_date": bd.strftime("%Y%m%d"),
                                                 "base_time": bt, "nx": int(nx), "ny": int(ny)}, timeout=20)
         r.raise_for_status()
@@ -3689,13 +3695,14 @@ def _load_kma_forecast(year, month, last_actual, current):
     """'기상청 예보 불러오기' 버튼 콜백 → 표 입력값(tot_fc_img_vals)에 채움"""
     key = _kma_service_key()
     if not key:
-        st.session_state["kma_err"] = ("기상청 인증키가 없습니다. 공공데이터포털에서 발급한 인증키를 아래 '연결 설정'에 "
-                                       "입력하거나 앱 Secrets에 KMA_SERVICE_KEY로 등록해주세요.")
+        st.session_state["kma_err"] = ("기상청 인증키가 없습니다. 아래 '연결 설정'에 인증키를 입력하거나 "
+                                       "앱 Secrets에 KMA_KEY로 등록해주세요.")
         return
     try:
         got, note = _kma_fetch_forecast(
             key, st.session_state.get("kma_reg", KMA_DEFAULT_REG),
-            st.session_state.get("kma_nx", KMA_DEFAULT_NX), st.session_state.get("kma_ny", KMA_DEFAULT_NY))
+            st.session_state.get("kma_nx", KMA_DEFAULT_NX), st.session_state.get("kma_ny", KMA_DEFAULT_NY),
+            source="hub" if str(st.session_state.get("kma_src", "기상청 API허브")).startswith("기상청") else "data")
     except Exception as e:
         st.session_state["kma_err"] = f"기상청 예보를 가져오지 못했습니다: {e}"
         return
@@ -3735,11 +3742,12 @@ def _render_forecast_image_input(year, month, last_actual, current):
         st.caption("기상청 단기예보(오늘~3일 뒤) + 중기기온예보(3~10일 뒤)의 최저·최고를 표에 채웁니다. "
                    "11일 뒤부터는 없어서 캡처 또는 Normal+Δ°C를 사용합니다.")
     with _sub_expander("⚙️ 기상청 연결 설정 (인증키 · 지역)", expanded=False):
+        st.radio("인증키 종류", ["기상청 API허브 (authKey · 앱스크립트에서 쓰는 키)", "공공데이터포털 (serviceKey)"],
+                 horizontal=True, key="kma_src")
         if _kma_secret_key():
-            st.caption("앱 Secrets(KMA_SERVICE_KEY)에 인증키가 등록되어 있습니다.")
+            st.caption("앱 Secrets(KMA_KEY)에 인증키가 등록되어 있습니다.")
         else:   # 위젯을 항상 그려야 입력한 값이 유지됨
-            st.text_input("공공데이터포털 인증키 (또는 앱 Secrets의 KMA_SERVICE_KEY)", type="password",
-                          key="kma_key_input")
+            st.text_input("인증키 (또는 앱 Secrets에 KMA_KEY로 등록)", type="password", key="kma_key_input")
         z1, z2, z3 = st.columns(3)
         z1.text_input("중기기온 예보구역 코드 (대구)", value=KMA_DEFAULT_REG, key="kma_reg")
         z2.number_input("단기예보 격자 X (nx)", value=KMA_DEFAULT_NX, step=1, key="kma_nx")
