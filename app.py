@@ -3594,123 +3594,6 @@ def _apply_forecast_image(year, month, current, parsed):
     st.session_state["tot_fc_img_msg"] = f"✅ {len(parsed)}일치 최저·최고기온을 표에 입력했습니다."
 
 
-KMA_MID_URL = "https://apis.data.go.kr/1360000/MidFcstInfoService/getMidTa"
-KMA_SHORT_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst"
-KMA_DEFAULT_REG = "11H10701"     # 중기기온 예보구역 코드 (대구) — 화면에서 수정 가능
-KMA_DEFAULT_NX, KMA_DEFAULT_NY = 89, 90   # 단기예보 격자 (대구 중구) — 화면에서 수정 가능
-
-
-def _kma_secret_key():
-    try:
-        return str(st.secrets.get("KMA_SERVICE_KEY", "") or "").strip()
-    except Exception:
-        return ""
-
-
-def _kma_service_key():
-    return _kma_secret_key() or str(st.session_state.get("kma_key_input", "")).strip()
-
-
-def _kma_items(resp):
-    """공공데이터포털 JSON 응답 → item 리스트 (오류 응답이면 예외)"""
-    try:
-        j = resp.json()
-    except Exception:
-        raise RuntimeError(f"응답을 해석하지 못했습니다: {resp.text[:120]}")
-    head = j.get("response", {}).get("header", {})
-    if str(head.get("resultCode", "00")) != "00":
-        raise RuntimeError(f"{head.get('resultMsg', '오류')} (코드 {head.get('resultCode')})")
-    items = j.get("response", {}).get("body", {}).get("items", {})
-    items = items.get("item", []) if isinstance(items, dict) else []
-    return items if isinstance(items, list) else [items]
-
-
-def _kma_fetch_forecast(key, reg_id, nx, ny, now=None):
-    """기상청 단기예보(오늘~3일 뒤) + 중기기온예보(3~10일 뒤)에서 일별 최저·최고기온을 가져옴.
-    반환: ({Timestamp(날짜): (최저, 최고)}, 안내문구)"""
-    from urllib.parse import unquote
-    key = unquote(key)
-    now = now or pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
-    today = now.normalize()
-    out, notes = {}, []
-
-    # ① 중기기온: 발표(06시·18시) 후 3~10일
-    tms = [t for t in (today + pd.Timedelta(hours=18), today + pd.Timedelta(hours=6),
-                       today - pd.Timedelta(hours=6), today - pd.Timedelta(hours=18))
-           if t <= now - pd.Timedelta(minutes=30)][:3]
-    mid, mid_err = {}, None
-    for tm in tms:
-        try:
-            r = requests.get(KMA_MID_URL, params={"serviceKey": key, "pageNo": 1, "numOfRows": 10,
-                                                  "dataType": "JSON", "regId": reg_id,
-                                                  "tmFc": tm.strftime("%Y%m%d%H%M")}, timeout=20)
-            r.raise_for_status()
-            items = _kma_items(r)
-            if items:
-                it = items[0]
-                for n in range(3, 11):
-                    lo, hi = it.get(f"taMin{n}"), it.get(f"taMax{n}")
-                    if lo not in (None, "") and hi not in (None, ""):
-                        mid[tm.normalize() + pd.Timedelta(days=n)] = (float(lo), float(hi))
-                if mid:
-                    notes.append(f"중기 {tm:%m/%d %H시} 발표")
-                    break
-        except Exception as e:
-            mid_err = e
-    out.update(mid)
-
-    # ② 단기예보: 오늘~3일 뒤 (TMN·TMX) — 중기보다 우선
-    try:
-        bd, bt = (today, "0200") if now.hour >= 3 else (today - pd.Timedelta(days=1), "2300")
-        r = requests.get(KMA_SHORT_URL, params={"serviceKey": key, "pageNo": 1, "numOfRows": 1500,
-                                                "dataType": "JSON", "base_date": bd.strftime("%Y%m%d"),
-                                                "base_time": bt, "nx": int(nx), "ny": int(ny)}, timeout=20)
-        r.raise_for_status()
-        tmn, tmx = {}, {}
-        for it in _kma_items(r):
-            d = pd.Timestamp(str(it.get("fcstDate")))
-            if it.get("category") == "TMN":
-                tmn[d] = float(it["fcstValue"])
-            elif it.get("category") == "TMX":
-                tmx[d] = float(it["fcstValue"])
-        short = {d: (tmn[d], tmx[d]) for d in tmn if d in tmx}
-        out.update(short)
-        if short:
-            notes.append(f"단기 {bd:%m/%d} {bt[:2]}시 발표")
-    except Exception as e:
-        if not out:
-            raise RuntimeError(f"단기예보도 가져오지 못했습니다: {e}" + (f" / 중기: {mid_err}" if mid_err else ""))
-    if not out and mid_err:
-        raise RuntimeError(f"중기예보를 가져오지 못했습니다: {mid_err}")
-    return out, " · ".join(notes)
-
-
-def _load_kma_forecast(year, month, last_actual, current):
-    """'기상청 예보 불러오기' 버튼 콜백 → 표 입력값(tot_fc_img_vals)에 채움"""
-    key = _kma_service_key()
-    if not key:
-        st.session_state["kma_err"] = ("기상청 인증키가 없습니다. 공공데이터포털에서 발급한 인증키를 아래 '연결 설정'에 "
-                                       "입력하거나 앱 Secrets에 KMA_SERVICE_KEY로 등록해주세요.")
-        return
-    try:
-        got, note = _kma_fetch_forecast(
-            key, st.session_state.get("kma_reg", KMA_DEFAULT_REG),
-            st.session_state.get("kma_nx", KMA_DEFAULT_NX), st.session_state.get("kma_ny", KMA_DEFAULT_NY))
-    except Exception as e:
-        st.session_state["kma_err"] = f"기상청 예보를 가져오지 못했습니다: {e}"
-        return
-    n_days = pd.Timestamp(year=year, month=month, day=1).days_in_month
-    parsed = {d.day: v for d, v in got.items()
-              if d.year == year and d.month == month and last_actual < d.day <= n_days}
-    if not parsed:
-        st.session_state["kma_err"] = (f"가져온 예보 중 {month}월 {last_actual + 1}일 이후 날짜가 없습니다. "
-                                       "분석 월과 실적 마지막 일을 확인해주세요.")
-        return
-    _apply_forecast_image(year, month, current, parsed)
-    st.session_state["tot_fc_img_msg"] = (f"✅ 기상청 예보 {len(parsed)}일치({month}월 {min(parsed)}~{max(parsed)}일)를 "
-                                          f"표에 입력했습니다. ({note})")
-
-
 def _render_forecast_image_input(year, month, last_actual, current):
     ver = st.session_state.get("tot_fc_img_ver", 0)
     msg = st.session_state.pop("tot_fc_img_msg", None)
@@ -3723,27 +3606,6 @@ def _render_forecast_image_input(year, month, last_actual, current):
                 "</style>", unsafe_allow_html=True)
     st.markdown('<div style="font-size:1.15rem;font-weight:800;color:#111827;margin:0.2rem 0 0.1rem 0;">'
                 '📷 주간예보 입력</div>', unsafe_allow_html=True)
-    err = st.session_state.pop("kma_err", None)
-    if err:
-        st.error(err)
-    k1, k2 = st.columns([2, 3])
-    with k1:
-        st.button("🌐 기상청 예보 자동 불러오기 (단기+중기)", type="primary", key="btn_kma_load",
-                  on_click=_load_kma_forecast, args=(year, month, last_actual, current),
-                  use_container_width=True)
-    with k2:
-        st.caption("기상청 단기예보(오늘~3일 뒤) + 중기기온예보(3~10일 뒤)의 최저·최고를 표에 채웁니다. "
-                   "11일 뒤부터는 없어서 캡처 또는 Normal+Δ°C를 사용합니다.")
-    with _sub_expander("⚙️ 기상청 연결 설정 (인증키 · 지역)", expanded=False):
-        if _kma_secret_key():
-            st.caption("앱 Secrets(KMA_SERVICE_KEY)에 인증키가 등록되어 있습니다.")
-        else:   # 위젯을 항상 그려야 입력한 값이 유지됨
-            st.text_input("공공데이터포털 인증키 (또는 앱 Secrets의 KMA_SERVICE_KEY)", type="password",
-                          key="kma_key_input")
-        z1, z2, z3 = st.columns(3)
-        z1.text_input("중기기온 예보구역 코드 (대구)", value=KMA_DEFAULT_REG, key="kma_reg")
-        z2.number_input("단기예보 격자 X (nx)", value=KMA_DEFAULT_NX, step=1, key="kma_nx")
-        z3.number_input("단기예보 격자 Y (ny)", value=KMA_DEFAULT_NY, step=1, key="kma_ny")
     with st.container(key="tot_fc_img_box"):
         up = st.file_uploader(
             "주간예보 캡처로 자동 입력 — 캡처 후 이 화면에서 Ctrl+V, 또는 이미지를 끌어다 놓기",
@@ -3862,7 +3724,12 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
             return float(lo + w * (hi - lo))
         return (lo + hi) / 2
 
-    if not fit_ok:
+    if fit_ok:
+        st.caption(
+            f"📐 시트의 일별 기온 {len(hist):,}일({', '.join(str(m) for m in sorted(near))}월)을 분석한 환산식: "
+            f"평균기온 = 최저 + {w:.3f} × (최고 − 최저) · 최저와 최고가 같으면 그 값 그대로 "
+            f"(R²={r2_fit:.3f}, 평균오차 {mae_fit:.2f}℃)")
+    else:
         st.caption("시트에서 일별 최저·최고기온 이력을 충분히 읽지 못해 (최저+최고)÷2로 계산합니다.")
 
     # ── 일별 Normal 기온: 학습 기온 연도의 같은 날짜 평균 (월이 덜 끝난 해는 직전연도로 대체) ──
