@@ -3599,9 +3599,18 @@ def _render_forecast_image_input(year, month, last_actual, current):
     msg = st.session_state.pop("tot_fc_img_msg", None)
     if msg:
         st.success(msg)
+    st.markdown(
+        """<style>
+        .st-key-tot_fc_img_box [data-testid="stFileUploaderDropzone"] {
+            background: #E5E7EB; border: 2px dashed #6B7280; border-radius: 10px; padding: 1.1rem 1rem;
+        }
+        .st-key-tot_fc_img_box [data-testid="stFileUploaderDropzone"]:hover { background: #D1D5DB; }
+        </style>
+        <div style="font-size:1.15rem; font-weight:800; color:#111827; margin:0.2rem 0 0.1rem 0;">
+        📷 주간예보 입력</div>""", unsafe_allow_html=True)
     with st.container(key="tot_fc_img_box"):
         up = st.file_uploader(
-            "📷 주간예보 캡처로 자동 입력 — 캡처 후 이 화면에서 Ctrl+V, 또는 이미지를 끌어다 놓기",
+            "주간예보 캡처로 자동 입력 — 캡처 후 이 화면에서 Ctrl+V, 또는 이미지를 끌어다 놓기",
             type=["png", "jpg", "jpeg"], key=f"tot_fc_img_{ver}")
     components.html(_PASTE_JS, height=0)
     if up is None:
