@@ -3599,15 +3599,13 @@ def _render_forecast_image_input(year, month, last_actual, current):
     msg = st.session_state.pop("tot_fc_img_msg", None)
     if msg:
         st.success(msg)
-    st.markdown(
-        """<style>
-        .st-key-tot_fc_img_box [data-testid="stFileUploaderDropzone"] {
-            background: #E5E7EB; border: 2px dashed #6B7280; border-radius: 10px; padding: 1.1rem 1rem;
-        }
-        .st-key-tot_fc_img_box [data-testid="stFileUploaderDropzone"]:hover { background: #D1D5DB; }
-        </style>
-        <div style="font-size:1.15rem; font-weight:800; color:#111827; margin:0.2rem 0 0.1rem 0;">
-        📷 주간예보 입력</div>""", unsafe_allow_html=True)
+    st.markdown("<style>"
+                '.st-key-tot_fc_img_box [data-testid="stFileUploaderDropzone"]{background:#E5E7EB;'
+                'border:2px dashed #6B7280;border-radius:10px;padding:1.1rem 1rem;}'
+                '.st-key-tot_fc_img_box [data-testid="stFileUploaderDropzone"]:hover{background:#D1D5DB;}'
+                "</style>", unsafe_allow_html=True)
+    st.markdown('<div style="font-size:1.15rem;font-weight:800;color:#111827;margin:0.2rem 0 0.1rem 0;">'
+                '📷 주간예보 입력</div>', unsafe_allow_html=True)
     with st.container(key="tot_fc_img_box"):
         up = st.file_uploader(
             "주간예보 캡처로 자동 입력 — 캡처 후 이 화면에서 Ctrl+V, 또는 이미지를 끌어다 놓기",
@@ -3719,10 +3717,7 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         mae_fit = float(np.mean(np.abs(_pred - hist["평균기온"].values)))
         mae_simple = float(np.mean(np.abs((hist["최저"] + hist["최고"]).values / 2 - hist["평균기온"].values)))
         r2_fit = float(r2_score(hist["평균기온"].values, _pred))
-    methods = ["시트 이력 분석 (최저·최고 → 평균기온)", "단순평균 ((최저+최고)÷2)"] if fit_ok \
-        else ["단순평균 ((최저+최고)÷2)"]
-    method = st.radio("예보일 평균기온 계산 방식", methods, horizontal=True, key="tot_detail_method")
-    use_fit = fit_ok and method.startswith("시트")
+    use_fit = fit_ok   # 시트 이력으로 만든 환산식을 기본으로 사용 (이력이 부족할 때만 (최저+최고)÷2)
 
     def _avg_temp(lo, hi):
         if use_fit:
@@ -3733,9 +3728,9 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         st.caption(
             f"📐 시트의 일별 기온 {len(hist):,}일({', '.join(str(m) for m in sorted(near))}월)을 분석한 환산식: "
             f"평균기온 = 최저 + {w:.3f} × (최고 − 최저) · 최저와 최고가 같으면 그 값 그대로 "
-            f"(R²={r2_fit:.3f}, 평균오차 {mae_fit:.2f}℃ · 단순평균 평균오차 {mae_simple:.2f}℃)")
+            f"(R²={r2_fit:.3f}, 평균오차 {mae_fit:.2f}℃)")
     else:
-        st.caption("시트에서 일별 최저·최고기온 이력을 충분히 읽지 못해 단순평균으로 계산합니다.")
+        st.caption("시트에서 일별 최저·최고기온 이력을 충분히 읽지 못해 (최저+최고)÷2로 계산합니다.")
 
     # ── 일별 Normal 기온: 학습 기온 연도의 같은 날짜 평균 (월이 덜 끝난 해는 직전연도로 대체) ──
     used_years = []
@@ -3959,7 +3954,7 @@ def render_detailed_temp_split(result, temp_daily, temp_avg_years, lookup, train
         render_centered_table(show, int_cols=["공급량(MJ)"], extra_class="gray-head")
 
     st.caption(f"※ 일별 3차식은 {fmt_years_corr(train_years)}의 일별 기온↔공급량으로 학습(R²={r2_daily:.3f})했고, "
-               f"예보일 평균기온은 {'시트 이력으로 학습한 최저·최고 환산식' if use_fit else '(최저+최고)÷2 단순평균'}으로 계산했습니다. "
+               f"예보일 평균기온은 {'시트 이력으로 학습한 최저·최고 환산식' if use_fit else '(최저+최고)÷2'}으로 계산했습니다. "
                f"Normal 기온은 {', '.join(str(y) for y in used_years)}년 {month}월 같은 날짜의 평균입니다. "
                "위 월 단위 모형(Normal·기온분리)과는 계산 방식이 달라 값이 다를 수 있습니다.")
 
